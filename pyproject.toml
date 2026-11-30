@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cutaudio"
+version = "0.3.0"
+description = "有声书批处理：自动剪掉每个文件的片头片尾和主播插话，文件名和格式不变；可选拼成带章节的 m4b（全程本机离线）"
+readme = "README.md"
+requires-python = ">=3.10,<3.15"   # onnxruntime 等还没有 3.15 的安装包
+license = {text = "MIT"}
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "av>=12",
+    "imageio-ffmpeg>=0.5",
+    "faster-whisper>=1.1",
+    "pyyaml>=6",
+]
+
+[project.urls]
+Homepage = "https://github.com/foodsaid/cutaudio"
+Issues = "https://github.com/foodsaid/cutaudio/issues"
+
+[project.optional-dependencies]
+# 显卡语音识别需要（没有 NVIDIA 显卡不用装，会自动退回 CPU）
+gpu = ["nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+cutaudio = "cutaudio.cli:main"
+ca = "cutaudio.cli:main"             # 简写：ca auto 示例书
+
+[tool.setuptools]
+packages = ["cutaudio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: 合成音频跑完整流程（约半分钟）"]
+
+[tool.ruff]
+line-length = 160
+target-version = "py310"
+
+[tool.ruff.lint]
+# 只查真正的错误：语法错误、未定义的名字、没用到的导入和变量。代码风格不强制。
+select = ["E9", "F"]

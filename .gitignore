@@ -1,0 +1,16 @@
+# 数据一律不进仓库：音频、配置、缓存、输出都放在仓库以外的数据目录；这里再挡一道
+data/
+.venv/
+__pycache__/
+*.pyc
+*.m4a
+*.m4b
+*.mp3
+*.npy
+*.npz
+# 构建与测试产物
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/

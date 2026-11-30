@@ -1,0 +1,34 @@
+name: Release
+
+# 打标签即发布： git tag v0.1.0 && git push origin v0.1.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: 标签必须和 pyproject.toml 里的版本一致
+        run: |
+          v=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "标签 $GITHUB_REF_NAME 与版本 $v 不一致"; exit 1; }
+      - name: 发布前先过一遍检查和测试
+        run: |
+          pip install -e ".[dev]" build
+          ruff check .
+          pytest -q
+      - name: 打包
+        run: python -m build
+      - name: 创建 GitHub Release 并附上安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes

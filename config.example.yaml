@@ -1,0 +1,12 @@
+# 配置样例。复制到数据目录的 configs/书名.yaml 再修改；文件名（去掉 .yaml）就是输出用的书名。
+# 相对路径都相对于“configs 的上一级目录”，也就是数据目录（例如 ~/cutaudio-data）。
+input: books/书所在的文件夹      # 分集文件所在文件夹，或带章节的 m4b 所在文件夹
+book: {title: 书名, author: 作者, narrator: 演播, year: 2022}
+# 成品默认“逐个修剪”：和原始文件一一对应、文件名和格式不变、不转码，只剪掉每个文件的开头、结尾
+# output_mode: merge             # 改成合并成 m4b 分卷（放在 output/书名/合并/）
+parts: auto                      # 合并时的分卷数：auto（约 35 小时一卷）或 1~20
+# export_episodes: true          # 合并时另外导出逐集文件
+# llm: {enabled: true}           # 主播的即兴插话/口播广告交给本地 Qwen 判断（需本机 Ollama）
+# tail_window: 400               # 集尾口播广告很长时加大
+# platform_words: [某听书平台]     # 这本书所在平台/App 的名字，主播口播里出现即视为插话
+# chat_words: [某粉丝团名]          # 这位主播专用的口头语

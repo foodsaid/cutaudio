@@ -1,0 +1,366 @@
+"""公共工具：配置、路径、集数解析、指纹与安静点。"""
+import os, re, json, hashlib
+import numpy as np
+import yaml
+
+SR = 16000          # 分析用采样率
+FPS = 20            # 指纹帧率（每帧 50ms）
+HOP, WIN = SR // FPS, 2048
+AUDIO_EXT = ('.m4a', '.m4b', '.mp3', '.aac', '.mp4', '.flac', '.opus', '.ogg', '.wav', '.wma')
+
+DEFAULTS = dict(
+    input=None, output=None, work=None,
+    book=dict(title=None, author=None, narrator=None, year=None),
+    output_mode='trim',           # trim：逐个修剪（默认，成品和原始文件同名、不转码）；merge：合并成 m4b 分卷
+    parts='auto',                 # merge 时的分卷数：auto 或 1~20
+    hours_per_part=35,            # auto 时每卷目标小时数
+    announcement='keep',          # keep：每集从“第N集(+标题)”开口处开始，前面的片头、插话剪掉；cut：报幕也剪掉，直接从正文开始
+    remove_announcement=None,     # 旧写法：true 等同 announcement: cut；false = 只剪片头、不找报幕
+    trim_tail_sfx=True,           # 片尾前的过场音效一并剪掉
+    keep_untouched=['片花', '预告', '主题曲', '片尾曲', 'BGM'],  # 标题含这些词的集不做任何剪切
+    head_window=75, tail_window=90,   # 每集首/尾参与分析的秒数
+    head_listen=420, tail_listen=900,  # 没听到报幕 / 片尾前插话很长时，最多往后/往前听多少秒
+    platform_words=[],            # 听书平台/App 的名字，主播口播里常出现，出现即视为主播插话
+    chat_words=[],                # 本书主播专用的口头语（如粉丝团名），出现即视为主播插话
+    export_episodes=False,        # 另外导出逐集文件（重命名+剪切后）
+    exclude=[],                   # 不放进成品的集（文件编号），如混进来的别的书、预告：[736, 998]
+    swap=[],                      # 顺序颠倒、要对调的两集（文件编号）：[[957, 958]]
+    integrity_ok=[],              # 集数核对报了、但确认没问题的集（不再提醒）
+    keep_windows=False,           # auto 做完后保留 work/书名/win（每集首尾窗口，十几 GB）；默认清掉，需要时自动重新生成
+    chapter_title='第{num}集 {title}',
+    episode_filename='{num} {title}',
+    target_bitrate='auto',        # 混合编码需要统一时的码率（kbps）
+    # screen_model：先用快模型过一遍、有疑问的集再用 model 复查（auto = 本机有 large-v3-turbo 就用；'' 关闭）
+    # threads：同时精修几集（显卡识别时别的线程做解码、规则判断、等大模型）
+    asr=dict(model='large-v3', device='cuda', compute_type='float16', screen_model='auto', threads=2),
+    llm=dict(enabled=False, model='qwen3.5:9b', url='http://localhost:11434', max_cut=900),
+)
+
+
+def merge_mode(cfg):
+    """成品是不是合并成 m4b：配置写了 output_mode: merge、这次加了 --merge / --parts，或要导出逐集文件。"""
+    return bool(cfg.get('_merge')) or cfg.get('output_mode') == 'merge' or bool(cfg.get('export_episodes'))
+
+
+def data_root():
+    """数据目录：环境变量 CUTAUDIO_DATA，没设就是 ~/cutaudio-data。"""
+    return os.path.abspath(os.path.expanduser(os.environ.get('CUTAUDIO_DATA') or '~/cutaudio-data'))
+
+
+def resolve_target(arg, want='any'):
+    """命令行给的书文件夹/配置文件 -> 实际存在的路径。不必先 cd 到数据目录：
+    原样找不到时，再到数据目录、其下 books/、configs/ 里找；只写书名开头也行（只能唯一对上一本）。
+    want: 'dir' 只要书文件夹，'config' 只要配置文件，'any' 都行。"""
+    arg = os.path.expanduser(arg.strip().rstrip('/'))
+    ok = {'dir': os.path.isdir, 'config': os.path.isfile}.get(want, os.path.exists)
+    if ok(arg):
+        return arg
+    root = data_root()
+    tries = [arg] if os.path.isabs(arg) else [os.path.join(root, arg), os.path.join(root, 'books', arg),
+                                              os.path.join(root, 'configs', arg), os.path.join(root, 'configs', arg + '.yaml')]
+    for p in tries:
+        if ok(p):
+            return p
+    base = os.path.basename(arg)
+    pools = {'dir': ['books'], 'config': ['configs']}.get(want, ['books', 'configs'])
+    found = []
+    for sub in pools:
+        d = os.path.join(root, sub)
+        if os.path.isdir(d):
+            found += [os.path.join(d, n) for n in sorted(os.listdir(d))
+                      if n.startswith(base) and ok(os.path.join(d, n)) and (sub == 'books' or n.endswith('.yaml'))]
+    # 书名开头同时对上书文件夹和配置时，取书文件夹
+    books = [p for p in found if os.path.isdir(p)]
+    found = books if want != 'config' and books else found
+    if len(found) == 1:
+        return found[0]
+    msg = [f'找不到：{arg}']
+    if len(found) > 1:
+        msg += ['对上了好几个，请写得更完整：'] + [f'  {os.path.relpath(p, root)}' for p in found]
+    else:
+        msg.append(f'（已在当前目录和数据目录 {root} 里找过）')
+        bd = os.path.join(root, 'books')
+        if os.path.isdir(bd):
+            names = sorted(n for n in os.listdir(bd) if os.path.isdir(os.path.join(bd, n)))
+            if names:
+                msg += ['数据目录 books/ 里现有：'] + [f'  {n}' for n in names]
+    raise SystemExit('\n'.join(msg))
+
+
+def load_config(path):
+    cfg = json.loads(json.dumps(DEFAULTS))
+    with open(path, encoding='utf-8') as f:
+        user = yaml.safe_load(f) or {}
+    for k, v in user.items():
+        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+            cfg[k].update(v)
+        else:
+            cfg[k] = v
+    base = os.path.dirname(os.path.abspath(path))
+    root = os.path.dirname(base)
+    for k in ('input', 'output', 'work'):
+        if cfg[k] and not os.path.isabs(cfg[k]):
+            cfg[k] = os.path.normpath(os.path.join(root, cfg[k]))
+    name = os.path.splitext(os.path.basename(path))[0]
+    cfg['name'] = name
+    cfg['output'] = cfg['output'] or os.path.join(root, 'output', name)
+    cfg['work'] = cfg['work'] or os.path.join(root, 'work', name)
+    os.makedirs(cfg['work'], exist_ok=True)
+    relocate(cfg, root)
+    return cfg
+
+
+def _swap_root(o, old, new):
+    if isinstance(o, str):
+        return new + o[len(old):] if o == old or o.startswith(old + os.sep) else o
+    if isinstance(o, list):
+        return [_swap_root(v, old, new) for v in o]
+    if isinstance(o, dict):
+        return {k: _swap_root(v, old, new) for k, v in o.items()}
+    return o
+
+
+def relocate(cfg, root):
+    """数据目录整个搬了家（或改了名）时，把缓存里记的旧路径改成新路径，不必重新扫描。
+
+    每本书的工作目录里有个 .root 文件，记着上次运行时数据目录在哪；和现在不一样就说明搬过。"""
+    mark = os.path.join(cfg['work'], '.root')
+    old = None
+    if os.path.exists(mark):
+        with open(mark, encoding='utf-8') as f:
+            old = f.read().strip()
+    if old == root:
+        return False
+    if old:
+        for fn in ('scan.json', 'outputs.json', 'trim_outputs.json'):
+            p = os.path.join(cfg['work'], fn)
+            if os.path.exists(p):
+                jdump(_swap_root(jload(p), old, root), p)
+        print(f'数据目录从 {old} 搬到了 {root}，已更新缓存里的路径')
+    with open(mark, 'w', encoding='utf-8') as f:
+        f.write(root)
+    return bool(old)
+
+
+def wpath(cfg, *p):
+    d = os.path.join(cfg['work'], *p[:-1])
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, p[-1])
+
+
+def src_key(path):
+    return hashlib.md5(os.path.basename(path).encode()).hexdigest()[:10]
+
+
+CN = {c: i for i, c in enumerate('零一二三四五六七八九')}
+CN.update({'两': 2, '兩': 2, '〇': 0})
+
+
+def cn2int(s):
+    if s.isdigit():
+        return int(s)
+    total, cur, seen = 0, 0, False
+    for ch in s:
+        if ch in CN:
+            cur = cur * 10 + CN[ch] if not seen and cur and all(u not in s for u in '十百千') else CN[ch]
+        elif ch in '十百千':
+            unit = {'十': 10, '百': 100, '千': 1000}[ch]
+            total += (cur or 1) * unit
+            cur = 0
+            seen = True
+    return total + cur
+
+
+# 分段的叫法：第N集 / 章 / 回 / 话 / 节 / 篇 / 段（繁体也认）
+EP_UNIT = '集章回话話节節篇段'
+# 念出来的报幕里“集”常被语音识别听成这些字
+EP_UNIT_HEARD = EP_UNIT + '期级級季即籍辑輯急及吉极極几幾题題'
+NUM_RE = re.compile(rf'第\s*(?:([0-9]+|[零〇一二两兩三四五六七八九十百千]+)\s*[{EP_UNIT}期]|([0-9]{{2,5}})(?=\s|$))')
+
+
+# 标题括号里的推广语：“（搜新书《某某》，订阅，好评抽会员）”“（更新晚了，抱歉）”之类，出现任一词就整段去掉。
+# “（一）”“（大结局）”“（2）”这类属于标题本身，保留。
+TITLE_AD_KW = ('搜|新书|订阅|好评|会员|认准|工作室|演播|主播|更新|抱歉|请假|断更|加更|月票|推荐票|打赏|点赞|五星|'
+               '关注|收藏|抽奖|福利|粉丝|上架|主页|VIP|vip|三部曲|完整版|免费听|收听|'
+               # 主播和听众说的话：致谢、请假、闲聊
+               '感谢|谢谢|看官|鞠躬|大家|小伙伴|爱你们|么么哒|亲亲|抱抱|催更|补更|播放量|麦克风|发布时间|'
+               '[0-9一二三四五六七八九十两]+更|^[（(【\\[〔]\\s*[）)】\\]〕]$')   # “第三更”“两更”；空括号
+# 不带括号的引导语：“…歌词在置顶评论”“链接见顶置留言”，从这里起到结尾都去掉
+TITLE_AD_TAIL = re.compile(r'(?:歌词|链接|地址|下载)?[在见看]?(?:置顶|顶置)(?:评论|留言).*$')
+_BRACKETS = (('（', '）'), ('(', ')'), ('【', '】'), ('[', ']'), ('〔', '〕'))
+
+
+def clean_title(title, extra_words=()):
+    """去掉标题里带推广语的括号段；末尾没闭合的普通括号（文件名被截断）补上右括号。"""
+    kw = re.compile(TITLE_AD_KW + ''.join('|' + re.escape(str(w).strip()) for w in extra_words if str(w).strip()))
+    s = TITLE_AD_TAIL.sub('', title)
+    for a, b in _BRACKETS:
+        s = re.sub(re.escape(a) + '[^' + re.escape(a + b) + ']*(?:' + re.escape(b) + '|$)',
+                   lambda m: ' ' if kw.search(m.group()) else m.group(), s)
+        if a in s and b not in s[s.rfind(a):]:
+            s = s.rstrip() + b
+    s = re.sub(r'^[\s\-_.·:：,，]+|[\s\-_.·:：,，]+$', '', s)
+    return re.sub(r'\s+', ' ', s)
+
+
+def unwrap(s):
+    """整个标题就是一段括号（“（遇到某人）”）时去掉括号。"""
+    m = re.fullmatch(r'[（(【\[〔]([^（）()【】\[\]〔〕]+)[）)】\]〕]', s.strip())
+    return m.group(1).strip() if m else s
+
+
+def parse_episode(name, book_title=None):
+    """从文件名/章节名解析 (集数, 干净标题)。"""
+    s = os.path.splitext(name)[0] if name.lower().endswith(AUDIO_EXT) else name
+    s = s.strip()
+    num = None
+    m = NUM_RE.search(s)
+    if m:
+        num = cn2int(m.group(1) or m.group(2))
+        s = (s[:m.start()] + ' ' + s[m.end():])
+    if book_title:
+        s = re.sub(r'[《「]?' + re.escape(book_title) + r'[》」]?', ' ', s, count=1)
+    if num is None:
+        # 没有“第N集”：开头的数字（“012 古庙”“书名 012 古庙”），或前后都是空格/分隔符的 2~5 位数字
+        m = re.match(r'^\s*(\d{1,5})(?!\d)[\s._\-、]*', s)
+        if m:
+            num = int(m.group(1))
+            s = s[m.end():]
+            # “0012.书名012”：流水号后又重复了一遍集数
+            s = re.sub(r'^\s*0*' + str(num) + r'(?!\d)', ' ', s)
+        else:
+            m = re.search(r'(?:^|[\s._\-])(\d{2,5})(?=[\s._\-]|$)', s)
+            if m:
+                num = int(m.group(1))
+                s = s[:m.start()] + ' ' + s[m.end():]
+    return num, clean_title(s)
+
+
+def safe_name(s):
+    return re.sub(r'[\\/:*?"<>|\r\n\t]', '_', s).strip().rstrip('.')
+
+
+# ---------- 指纹 ----------
+_fr = np.fft.rfftfreq(WIN, 1 / SR)
+_edges = np.geomspace(300, 3400, 18)
+_M = np.array([((_fr >= a) & (_fr < b)).astype(np.float32) for a, b in zip(_edges[:-1], _edges[1:])])
+_w = np.hanning(WIN).astype(np.float32)
+
+
+PH = 4                 # 每个 50ms 帧内的相位数（细分辨率 12.5ms）
+FHOP = HOP // PH
+FFPS = FPS * PH
+
+
+def fine_bits(x):
+    """x: float32 16k 单声道 -> (细帧数,16) 布尔指纹；取 [r::PH] 即相位 r 的 50ms 指纹。"""
+    if len(x) < WIN + FHOP * PH:
+        return np.zeros((0, 16), bool)
+    fr = np.lib.stride_tricks.sliding_window_view(x, WIN)[::FHOP]
+    out = []
+    for i in range(0, len(fr), 8000):
+        P = np.abs(np.fft.rfft(fr[i:i + 8000] * _w, axis=1)) ** 2
+        out.append(np.log(P @ _M.T + 1e-10).astype(np.float32))
+    L = np.concatenate(out)
+    d = L[:, 1:] - L[:, :-1]
+    return (d[PH:] - d[:-PH]) > 0
+
+
+def quiet_point(x, lo, hi, sr=SR):
+    """x 内 [lo,hi] 秒范围最安静的 20ms 的中心时间与电平(dB)。"""
+    lo = max(0.0, lo)
+    hi = min(len(x) / sr, hi)
+    s = x[int(lo * sr):int(hi * sr)]
+    w = sr // 50
+    if len(s) < w:
+        return lo, 0.0
+    e = (s[:len(s) // w * w].reshape(-1, w).astype(np.float32) ** 2).mean(1)
+    k = int(np.argmin(e))
+    return lo + (k + .5) * w / sr, float(10 * np.log10(e[k] + 1e-10))
+
+
+def run_ff(args, **kw):
+    """运行 ffmpeg。一律加 -nostdin、不接终端输入：否则 ffmpeg 会把终端切成“不回显”来监听按键，
+    多个 ffmpeg 并行时互相记错原状态，退出后终端就再也看不到输入的字。"""
+    import subprocess
+    import imageio_ffmpeg
+    return subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-nostdin', *args], stdin=subprocess.DEVNULL, **kw)
+
+
+def pool(n):
+    """进程池。用 forkserver 起子进程，不直接 fork 当前进程：当前进程里已有语音检测、numpy 等的线程，
+    直接 fork 时子进程可能继承一把永远不会释放的锁而卡死（Python 3.12 起会警告，3.14 起默认就是 forkserver）。"""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    return ProcessPoolExecutor(max(1, int(n)), mp_context=mp.get_context('forkserver'))
+
+
+def jdump(obj, path):
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+
+
+def jload(path):
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def load_scan(cfg, notes=True):
+    """读 scan.json，并按当前规则重新清理各集标题（旧缓存里的推广语也能去掉，不必重新扫描）。
+    notes=True 时再套用大模型对括号备注的判断（title_notes.json），最后去掉包住整个标题的括号。"""
+    scan = jload(wpath(cfg, 'scan.json'))
+    extra = list(cfg.get('platform_words') or []) + list(cfg.get('chat_words') or [])
+    npath = wpath(cfg, 'title_notes.json')
+    nt = (jload(npath) if os.path.exists(npath) else {}) if notes else None
+    from .titles import apply_notes
+    for e in scan['episodes']:
+        e['title'] = clean_title(e['title'], extra)
+        if nt is not None:
+            e['title'] = apply_notes(e['title'], nt)
+    return scan
+
+
+# ---------- 一集里保留哪些部分 ----------
+# plan 里每集：head_cut（正文起点）、tail_cut（正文终点）、cuts（中间剪掉的段，[[起, 止], ...]），都是原音频本集内的秒数。
+# “播放时间”是成品里这一章的播放位置，等于把保留的各段首尾相接后的时间。
+
+def kept_segs(p):
+    """这一集保留的各段（原音频时间）。"""
+    segs, a = [], p['head_cut']
+    for c0, c1 in sorted(p.get('cuts') or []):
+        if c1 <= a or c0 >= p['tail_cut']:
+            continue
+        if c0 > a:
+            segs.append((a, c0))
+        a = max(a, c1)
+    if p['tail_cut'] > a:
+        segs.append((a, p['tail_cut']))
+    return segs
+
+
+def kept_len(p):
+    return sum(b - a for a, b in kept_segs(p))
+
+
+def play_to_src(p, t, after=False):
+    """播放时间 -> 原音频时间。正好落在剪口上时，after=False 取剪口前那段的末尾，True 取剪口后那段的开头。"""
+    segs = kept_segs(p)
+    if not segs:
+        return p['head_cut']
+    acc = 0.0
+    for k, (a, b) in enumerate(segs):
+        n = b - a
+        if t < acc + n or (t == acc + n and (not after or k == len(segs) - 1)):
+            return a + max(0.0, t - acc)
+        acc += n
+    return segs[-1][1]
+
+
+def src_to_play(p, s):
+    """原音频时间 -> 播放时间；这一刻已被剪掉时返回 None。"""
+    acc = 0.0
+    for a, b in kept_segs(p):
+        if a <= s <= b:
+            return acc + s - a
+        acc += b - a
+    return None
