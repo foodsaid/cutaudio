@@ -135,7 +135,7 @@ def merge_book_info(folder, meta):
 
 def locate(book_dir):
     """书的文件夹 -> (绝对路径, 数据目录, 配置文件路径, 认出的书目信息)。"""
-    book_dir = os.path.abspath(book_dir.rstrip('/'))
+    book_dir = os.path.abspath(book_dir.rstrip('/\\'))
     if not os.path.isdir(book_dir):
         raise SystemExit(f'找不到文件夹：{book_dir}')
     parent = os.path.dirname(book_dir)

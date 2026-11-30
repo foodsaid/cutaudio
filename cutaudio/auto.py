@@ -608,7 +608,8 @@ def run_queue(targets, **kw):
     results = []
     print(f'排队处理 {len(targets)} 本书，全程不提问；需要人拿主意的书会停下，接着做下一本。')
     for k, t in enumerate(targets):
-        print(f"\n{'#' * 70}\n# 第 {k + 1}/{len(targets)} 本：{os.path.basename(t.rstrip('/'))}\n{'#' * 70}", flush=True)
+        name = os.path.basename(t.rstrip('/\\'))
+        print(f"\n{'#' * 70}\n# 第 {k + 1}/{len(targets)} 本：{name}\n{'#' * 70}", flush=True)
         t0 = time.time()
         buf = io.StringIO()
         tee = _Tee(sys.stdout, buf)
@@ -629,7 +630,7 @@ def run_queue(targets, **kw):
             break
     lines = ['排队处理结果：']
     for t, code, why, dt in results:
-        name = os.path.basename(t.rstrip('/'))
+        name = os.path.basename(t.rstrip('/\\'))
         lines.append(f"  {'完成' if code == 0 else '停下'}  {name}  {dt / 60:.0f} 分钟" + (f'  —— {why}' if why else ''))
     rest = targets[len(results):]
     lines += [f'  未做  {os.path.basename(t.rstrip("/"))}' for t in rest]

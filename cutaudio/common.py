@@ -52,7 +52,7 @@ def resolve_target(arg, want='any'):
     """命令行给的书文件夹/配置文件 -> 实际存在的路径。不必先 cd 到数据目录：
     原样找不到时，再到数据目录、其下 books/、configs/ 里找；只写书名开头也行（只能唯一对上一本）。
     want: 'dir' 只要书文件夹，'config' 只要配置文件，'any' 都行。"""
-    arg = os.path.expanduser(arg.strip().rstrip('/'))
+    arg = os.path.expanduser(arg.strip().rstrip('/\\'))
     ok = {'dir': os.path.isdir, 'config': os.path.isfile}.get(want, os.path.exists)
     if ok(arg):
         return arg
@@ -299,7 +299,9 @@ def pool(n):
     直接 fork 时子进程可能继承一把永远不会释放的锁而卡死（Python 3.12 起会警告，3.14 起默认就是 forkserver）。"""
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
-    return ProcessPoolExecutor(max(1, int(n)), mp_context=mp.get_context('forkserver'))
+    # Windows 没有 forkserver，用 spawn（同样是新起的干净进程）
+    how = 'forkserver' if 'forkserver' in mp.get_all_start_methods() else 'spawn'
+    return ProcessPoolExecutor(max(1, int(n)), mp_context=mp.get_context(how))
 
 
 def jdump(obj, path):

@@ -46,6 +46,10 @@ def parse_parts(v):
 
 
 def main():
+    # Windows 中文终端默认 GBK，打印“✓”“━”“Ⅰ”会直接报错：按 UTF-8 输出，实在显示不了的字换成问号
+    for st in (sys.stdout, sys.stderr):
+        if (getattr(st, 'encoding', '') or '').lower().replace('-', '') != 'utf8' and hasattr(st, 'reconfigure'):
+            st.reconfigure(encoding='utf-8', errors='replace')
     args = sys.argv[1:]
     if not args or args[0] in ('-h', '--help'):
         print(__doc__); sys.exit(0 if args else 1)

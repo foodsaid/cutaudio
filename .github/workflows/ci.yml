@@ -14,12 +14,18 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python: ["3.10", "3.12"]
+        include:                       # Windows、macOS 也各跑一遍（都用 CPU，不装显卡库）
+          - os: windows-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -33,5 +39,7 @@ jobs:
         run: ruff check .
       - name: 测试（单元测试 + 合成音频全流程）
         run: pytest -q
+        env:
+          PYTHONUTF8: "1"
       - name: 命令行入口可用
         run: cutaudio --help

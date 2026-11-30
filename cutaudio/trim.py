@@ -62,7 +62,7 @@ def cut_file(src, dst, segs, cover, full_dur):
         shutil.copy2(src, tmp)
     else:
         lst = dst + '.list.txt'
-        q = src.replace("'", "'\\''")
+        q = src.replace('\\', '/').replace("'", "'\\''")       # Windows 路径的反斜杠在清单里会被当成转义符
         with open(lst, 'w', encoding='utf-8') as f:
             for a, b in segs:
                 f.write(f"file '{q}'\ninpoint {a:.3f}\noutpoint {b:.3f}\n")
