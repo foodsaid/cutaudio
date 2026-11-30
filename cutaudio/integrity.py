@@ -142,15 +142,6 @@ def blocking(res, cfg):
     return out
 
 
-def _span(ns):
-    ns = sorted(ns)
-    parts, a = [], ns[0]
-    for x, y in zip(ns, ns[1:] + [None]):
-        if y != x + 1:
-            parts.append(f'{a}' if a == x else f'{a}–{x}')
-            if y is not None:
-                a = y
-    return '、'.join(parts[:6]) + ('…' if len(parts) > 6 else '')
 
 
 def summary(res):

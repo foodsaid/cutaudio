@@ -222,7 +222,7 @@ def test_asr_falls_back_when_word_alignment_crashes(monkeypatch):
                     raise IndexError('boolean index did not match indexed array')
                 yield Seg('第一集', 0.5, 1.5)
             return gen(), None
-    monkeypatch.setattr(R, 'asr_model', lambda cfg: Model())
+    monkeypatch.setattr('cutaudio.asr.asr_model', lambda cfg: Model())     # 逐字识别在 asr.py 里
     assert R.transcribe_words({}, R.np.zeros(R.SR, R.np.float32)) == [('第一集', 0.5, 1.5)]
     assert R._tl({}, R.np.zeros(R.SR, R.np.float32))[0][:3] == (0.5, 1.5, '第一集')
 

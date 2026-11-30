@@ -3,129 +3,12 @@
 片尾：从“片尾前最后一句人声结束”处开始剪（连同过场音效）。
 可选：没有固定片尾的书，用语音识别 + 本地大模型判断集尾的口播广告。
 """
-import os, re, csv, difflib, threading, time
+import os, re, csv, difflib, time
 import numpy as np
-from .common import EP_UNIT_HEARD, SR, cn2int, jdump, jload, load_scan, quiet_point, wpath
-
-_NUM = '0-9零〇一二两兩三四五六七八九十百千'
-ANN_RE = re.compile(rf'^[第地帝弟的]?[{_NUM},，、 ]{{1,14}}[{EP_UNIT_HEARD}]')
-PUNC = re.compile(r'[\s,，。.!！?？、:：;；“”"\'《》〈〉（）()\[\]【】\-—…·]')
-
-_asr = None
-_asr_by = {}                 # 粗筛用的快模型等：名字 -> 模型
-_acache = None
-_lock = threading.RLock()
-
-
-class _State(threading.local):
-    """每个线程各自的临时状态：几集同时精修时互不干扰。"""
-    fb = None          # 插话起点的后备值
-    ls = None          # 最近一次集尾转写的句子
-    tier = ''          # 当前用哪个识别模型：'' = 配置里的主模型；否则是粗筛模型名
-    ht = ''            # 本集开头识别出的头几十个字（集数核对用：报的第几集、是不是别的书）
-    ann_pre = None     # 报幕开口落在片头模板里时，开口处（本集内秒数）
-    ann = None         # 本集报幕“第几集(+标题)”在本集里的起止秒（保留报幕时从这里开始）
-
-
-_S = _State()
-
-
-def preload_gpu_libs():
-    """把 pip 装的 NVIDIA 运行库（nvidia-cublas-cu12、nvidia-cudnn-cu12）提前载入本进程。
-
-    这些库装在 site-packages/nvidia/*/lib 下，系统默认找不到；提前载入后就不必再设置 LD_LIBRARY_PATH。
-    没装或载入失败都不报错，返回成功载入的个数。"""
-    import ctypes, glob, importlib.util
-    spec = importlib.util.find_spec('nvidia')
-    n = 0
-    for root in (spec.submodule_search_locations if spec else []):
-        for name in ('cublas/lib/libcublasLt.so.*', 'cublas/lib/libcublas.so.*', 'cudnn/lib/libcudnn.so.*', 'cudnn/lib/libcudnn_*.so.*'):
-            for f in sorted(glob.glob(os.path.join(root, name))):
-                try:
-                    ctypes.CDLL(f, mode=ctypes.RTLD_GLOBAL)
-                    n += 1
-                except OSError:
-                    pass
-    return n
-
-
-def _load_model(cfg, name, workers):
-    from faster_whisper import WhisperModel
-    a = cfg['asr']
-    if a['device'] != 'cpu':
-        preload_gpu_libs()
-    kw = dict(device=a['device'], compute_type=a['compute_type'], num_workers=workers)
-    try:      # 先用本机已下载的模型（离线可用、不去联网检查更新），没有才下载
-        return WhisperModel(name, local_files_only=True, **kw)
-    except Exception as ex:
-        if 'cuda' in str(ex).lower() or 'cublas' in str(ex).lower() or 'cudnn' in str(ex).lower():
-            raise
-        return WhisperModel(name, **kw)
-
-
-def asr_workers(cfg):
-    return max(1, int(cfg['asr'].get('workers') or 1))
-
-
-def asr_model(cfg):
-    global _asr
-    with _lock:
-        if _S.tier:
-            if _S.tier not in _asr_by:
-                _asr_by[_S.tier] = _load_model(cfg, _S.tier, asr_workers(cfg))
-            return _asr_by[_S.tier]
-        if _asr is None:
-            try:
-                _asr = _load_model(cfg, cfg['asr']['model'], asr_workers(cfg))
-            except Exception as ex:
-                print(f'显卡语音识别不可用（{ex}），改用 CPU small 模型')
-                from faster_whisper import WhisperModel
-                _asr = WhisperModel('small', device='cpu', compute_type='int8', cpu_threads=16)
-        return _asr
-
-
-def vad(x, min_sil=120):
-    from faster_whisper.vad import get_speech_timestamps, VadOptions
-    ts = get_speech_timestamps(x, VadOptions(threshold=0.5, min_silence_duration_ms=min_sil, speech_pad_ms=0,
-                                             min_speech_duration_ms=120))
-    return [(t['start'] / SR, t['end'] / SR) for t in ts]
-
-
-def asr_segments(cfg, x, words=True, **kw):
-    """语音识别，返回段列表。faster-whisper 在个别音频上对齐逐字时间会内部出错（IndexError 等），
-    这时改为不要逐字时间再识别一次，用整段的时间代替，不让一集的问题中断整本书。"""
-    if words:
-        try:
-            segs, _ = asr_model(cfg).transcribe(x, language='zh', word_timestamps=True, **kw)
-            return list(segs)
-        except (IndexError, ValueError, RuntimeError):
-            pass
-    segs, _ = asr_model(cfg).transcribe(x, language='zh', word_timestamps=False, **kw)
-    return list(segs)
-
-
-def seg_words(z):
-    """段里的逐字时间；没有（降级识别）时整段当一个词。"""
-    if getattr(z, 'words', None):
-        return [(w.word, float(w.start), float(w.end)) for w in z.words]
-    return [(z.text.strip(), float(z.start), float(z.end))] if z.text.strip() else []
-
-
-def transcribe_words(cfg, x, prompt=None):
-    segs = asr_segments(cfg, x, initial_prompt=prompt, condition_on_previous_text=False, vad_filter=False)
-    return [w for z in segs for w in seg_words(z)]
-
-
-# 识别报幕时给的示例提示：让模型把“第几集”写成汉字。模型偶尔会把提示原样吐出来（快模型尤其常见），
-# 这时的“第一千二百三十四集”不是报幕，要不带提示重新识别
-PROMPT_NUM = 1234
-ANN_PROMPT = '第一千二百三十四集。'
-NEUTRAL_PROMPT = '以下是普通话有声小说的录音。'
-
-
-def parroted(words):
-    t = ''.join(w[0] for w in words)
-    return '一千二百三十四' in t or '二千二百三十四' in t or '1234' in t
+from .common import SR, jdump, jload, load_scan, quiet_point, wpath
+# 语音识别和文字规则分别在 asr.py、words.py；这里照旧能用原来的名字（R.vad、R.is_chat ……）
+from .words import ANN_ANY, ANN_RE, NEAR_START, NUMBERED, OPEN_KW, PROMO_KW, PUNC, SURE_KW, WEAK_KW, _NUM, _plat, chat_score, drop_inserts, find_numbered, gap_before, greet_back, intro_before, is_chat, num_match, parse_num, sure_idx  # noqa: F401
+from .asr import ANN_PROMPT, HALLU, NEUTRAL_PROMPT, _S, _lock, _tl, asr_cached, asr_flush, asr_model, asr_segments, parroted, preload_gpu_libs, seg_words, transcribe_long, transcribe_words, vad  # noqa: F401
 
 
 def ann_words(cfg, key, x):
@@ -233,173 +116,14 @@ def skip_sting(seg, words, b):
     return first
 
 
-UNIT = EP_UNIT_HEARD
-NUMBERED = re.compile(rf'第?([{_NUM}]{{1,12}})[{UNIT}]')
-# 主播对听众说话时才会出现的词，分两档：
-# SURE 在小说正文里几乎不会出现，出现一个就算；WEAK 正文里也可能有（“各位”“红包”“会员”…），要凑够 3 种才算。
-SURE_KW = ('订阅|月票|推荐票|加更|断更|减更|催更|抽奖|专辑|评论区|五星好评|满分好评|兄弟姐妹们|'
-           '推荐收听|已经听完|新书等你|新书见|新书上架|年会员|现金红包|我的主页|'
-           '一直以来的支持|我播讲的|合播|下本书见|下一本书见|新书里见|千辛万苦才找到')
-WEAK_KW = ('小伙伴|兄弟们|转发|朋友圈|点赞|好评|打赏|书友|收听|宝子|关注我|新书|更新|主播|听众|各位|大家好|会员|红包|留言|投票|免费|本集|下集|上集|'
-           '番外|讲完|最后一集|支持|关注|谢谢你们|谢谢大家|跟大家|说明一下|录音|音质|这集|播讲的是')
-# 主播插话的开场白：长广告几乎都这样起头
-OPEN_KW = re.compile('(哈喽|嗨嗨|哈啰|hello).{0,8}(各位|大家|兄弟|小伙伴)|各位(兄弟|小伙伴)|大家好啊|插个话|我插一下')
-# 正文中间插的平台水印：“您正在收听的是由某平台出品的某书”。一句话，前后都是正文，不是集尾广告的开始。
-# 语音识别常丢字（“听的是由某平台出品的”）、或和后面的正文并成一句，所以看的是“其后是不是正文”，不只看字面
-INSERT_RE = re.compile('出品|正在收听')
-HALLU = re.compile('明镜|点点栏目|请不吝|字幕|第一千二百三十四集|优优独播|独播剧场|YoYo|Television')      # 语音识别在音乐/静音上的常见幻听
-
-
-def _plat(cfg):
-    """配置里 platform_words 给的平台名（听书平台、App 的名字），写成可拼进正则的 '|甲|乙'。"""
-    return ''.join('|' + re.escape(str(w).strip()) for w in cfg.get('platform_words') or [] if str(w).strip())
-
-
-def _sure(cfg):
-    """确定用语 = 通用词 + 平台名 + 演播者名字 + 配置里 chat_words 给的本书专用词（如粉丝团名）。"""
-    nar = PUNC.sub('', str(cfg['book'].get('narrator') or ''))
-    extra = [nar] if len(nar) >= 2 else []
-    extra += [str(w) for w in cfg.get('chat_words') or [] if str(w).strip()]
-    return SURE_KW + _plat(cfg) + ''.join('|' + re.escape(w) for w in extra)
-
-
-def chat_score(cfg, text):
-    """文本里主播用语的强度：>=3 视为有主播插话。"""
-    sure = _sure(cfg)
-    return 3 * len(set(re.findall(sure, text))) + len(set(re.findall(WEAK_KW, text)))
-
-
-def sure_idx(cfg, sents):
-    """含“确定是主播用语”的句子下标。"""
-    r = re.compile(_sure(cfg))
-    return [i for i, (_, _, t) in enumerate(sents) if r.search(t)]
-
-
-def gap_before(sents, j):
-    return sents[j][0] - sents[j - 1][1] if j > 0 else 0.0
-
-
-def is_chat(cfg, text):
-    return chat_score(cfg, text) >= 3
-
-
-# 念出来的片头介绍：“玄幻小说《示例书》多人有声剧，由某平台独家出品”“作者某某，演播某某”
-CREDIT_RE = re.compile('出品|独家|有声剧|有声书|有声小说|多人剧|广播剧|演播|播讲|主播|作者|原著|制作|改编|同名小说|联合|FM|fm')
-
-
-def intro_before(cfg, text):
-    """报幕（集数对得上）之前的这段话可以整段剪掉吗：主播插话，或者念出来的片头介绍。"""
-    return is_chat(cfg, text) or len(set(CREDIT_RE.findall(text))) >= 2
-
-
-def asr_cached(cfg, key, fn):
-    """语音识别结果落盘：以后只改规则时不必重新识别。粗筛模型的结果单独记（键前加模型名）。"""
-    global _acache
-    path = wpath(cfg, 'asr_cache.json')
-    if _S.tier:
-        key = f'{_S.tier}|{key}'
-    with _lock:
-        if _acache is None:
-            _acache = jload(path) if os.path.exists(path) else {}
-        if key in _acache:
-            return _acache[key]
-    v = fn()
-    with _lock:
-        _acache[key] = v
-        _acache['_n'] = _acache.get('_n', 0) + 1
-        if _acache['_n'] % 50 == 0:
-            jdump(_acache, path)
-    return v
-
-
-def asr_flush(cfg):
-    with _lock:
-        if _acache is not None:
-            jdump(_acache, wpath(cfg, 'asr_cache.json'))
-
-
 BOOK_END = 3  # 全书最后几集按“书尾”处理
 RV = 9       # 精修结果缓存的版本：规则改了就加 1，已做过的集按新规则重算（语音识别结果有缓存，很快）
-NEAR = 3      # 主播报的集数和文件编号差几集以内，仍认作本集报幕（主播报错号、平台多拆/少拆一集，常整段错开一两个数）
 
 
 # 快模型的结果里，哪些标记值得换主模型重做：剪口靠语音识别、程序自己也拿不准的。
 # 片头剪得比全书一般长短差很多，也常是快模型听错了。“开头插话20秒已剪”“片头前有6秒内容”“片尾剪切时长异常”
 # 这类只是记录情况（靠集数、片头片尾模板定的），换模型也不会变
 RECHECK = re.compile('建议试听|未发现片尾|疑似|未能确定|^ALT|片头剪切时长异常')
-NEAR_START = 10  # 开口第一句就是“第几集”时放宽：整本书前面多了几个片花、主题曲文件，会整体错开好几个数
-
-
-def _near(a, b, mod=None, near=NEAR):
-    d = (a - b) % mod if mod else a - b
-    if mod and d > mod // 2:
-        d -= mod
-    return abs(d) <= near
-
-
-def num_match(d, num, lenient=False, near=NEAR):
-    if d is None or d == PROMPT_NUM:
-        return False
-    if _near(d, num, near=near) or (num >= 100 and d >= 10 and _near(d % 100, num % 100, 100, near)):
-        return True
-    return lenient and d < 10 and _near(d, num % 10, 10, min(near, 4))    # 紧贴片头的报幕常被截掉前半，只能对上个位
-
-
-def parse_num(t):
-    m = re.search(rf'[{_NUM}]+', PUNC.sub('', t))
-    try:
-        return cn2int(m.group(0)) if m else None
-    except Exception:
-        return None
-
-
-def find_numbered(words, num, span=False):
-    """在带时间戳的词序列里找“第 num 集”（数字必须与集数相符）。返回结束秒或 None；span=True 时返回 (起, 止)。"""
-    cum, owner = '', []
-    for k, (w, a, b) in enumerate(words):
-        t = PUNC.sub('', w)
-        cum += t; owner += [k] * len(t)
-    for m in NUMBERED.finditer(cum):
-        try:
-            d = cn2int(m.group(1))
-        except Exception:
-            continue
-        if num_match(d, num):
-            end = words[owner[m.end() - 1]][2]
-            return (words[owner[m.start()]][1], end) if span else end
-    return None
-
-
-def _tl(cfg, x, off=0.0, vf=True, prompt=NEUTRAL_PROMPT):
-    segs = asr_segments(cfg, x, vad_filter=vf, condition_on_previous_text=False, initial_prompt=prompt)
-    out = []
-    for z in segs:
-        t = z.text.strip()
-        if t and not HALLU.search(t) and not (z.end - z.start > 20 and len(t) < 15):
-            out.append((off + float(z.start), off + float(z.end), t,
-                        [(w, off + a, off + b) for w, a, b in seg_words(z)]))
-    return out
-
-
-def transcribe_long(cfg, x):
-    """长片段转写。Whisper 偶尔会整段丢掉几十秒或在开头幻听，所以转写里出现 8 秒以上的空档就单独补识别一次。"""
-    segs = _tl(cfg, x)
-    W = len(x) / SR
-    edges = [0.0] + [v for a, b, _, _ in segs for v in (a, b)] + [W]
-    for g0, g1 in list(zip(edges[::2], edges[1::2])):
-        if g1 - g0 >= 8.0:
-            clip, off = x[int(max(0, g0 - 0.5) * SR):int(min(W, g1 + 0.5) * SR)], max(0, g0 - 0.5)
-            got = [z for z in _tl(cfg, clip, off, vf=False) if z[0] >= g0 - 0.3 and z[1] <= g1 + 0.3]
-            span = lambda zs: sum(z[1] - z[0] for z in zs)
-            if sum(b - a for a, b in vad(clip)) - span(got) > 5.0:
-                # 明明有人声却大段没认出来：带着“有声小说”的提示时，主播的大段闲聊常被整段认成“请不吝点赞……”而滤掉。
-                # 不带提示再认一次（实测能逐句认出来），取认出来更多的一次
-                alt = [z for z in _tl(cfg, clip, off, vf=False, prompt=None) if z[0] >= g0 - 0.3 and z[1] <= g1 + 0.3]
-                if span(alt) > span(got):
-                    got = alt
-            segs += got
-    segs.sort(key=lambda z: z[0])
-    return [(a, b, t) for a, b, t, _ in segs], [w for z in segs for w in z[3]]
 
 
 LLM_CALLS = {}
@@ -495,9 +219,6 @@ def chat_after(cfg, e, src, t_from):
         if r or last:
             return r
     return None
-
-
-ANN_ANY = re.compile(rf'^[第地帝弟的]?[{_NUM}]{{1,14}}[{EP_UNIT_HEARD}]')
 
 
 def ann_before(cfg, e, x, base):
@@ -683,28 +404,6 @@ def refine_head(cfg, e, reg, x, src=None):
     return 0.0, '', flags
 
 
-def _promo(cfg, t):
-    return bool(re.search(PROMO_KW.pattern + _plat(cfg), t)) or chat_score(cfg, t) > 0
-
-
-def drop_inserts(cfg, texts):
-    """去掉正文中间的平台水印：含“出品/正在收听”的那句，如果同一句里水印后面、或紧接着的几句是正文（没有任何推广用语），
-    就把水印部分删掉（整句都是水印则变成空串）。真正的片尾口播其后是作者/演播/订阅之类，不受影响。"""
-    out = list(texts)
-    for i in range(len(out) - 1, -1, -1):        # 从后往前：被拆成几句的水印，后半句先删，前半句再看就只剩正文
-        t = out[i]
-        ms = [m for m in INSERT_RE.finditer(t) if m.start() <= 40]
-        if not ms:
-            continue
-        m = ms[-1]
-        rest = re.sub(r'^的?\s*(《[^》]{0,20}》)?', '', t[m.end():])
-        nxt = [y for y in (PUNC.sub('', x) for x in out[i + 1:]) if y][:5]
-        if (len(PUNC.sub('', rest)) >= 10 and not _promo(cfg, rest)) or \
-                (nxt and sum(map(len, nxt)) >= 10 and not any(_promo(cfg, x) for x in nxt)):
-            out[i] = rest
-    return out
-
-
 def story_after(cfg, e, y, t):
     """y 窗口内 t 秒之后的 30 秒是不是小说正文（不是主播插话/推广）。跳过开头 1.5 秒（插播本身的尾巴）。"""
     seg = y[int((t + 1.5) * SR):int(min(len(y) / SR, t + 32) * SR)]      # 跳过插播本身的尾巴
@@ -796,11 +495,6 @@ def refine_tail(cfg, e, reg, y, src=None):
     return max(0.0, cut + shift), how, flags
 
 
-# 没有固定片尾的书：集尾口播广告的关键词（比主播用语宽，只用来决定要不要问大模型）
-PROMO_KW = re.compile('本集|播讲完毕|播放完毕|感谢.{0,4}收听|谢谢.{0,4}收听|订阅|月票|转发|朋友圈|评论|抽奖|红包|关注|专辑|主播|下集|下一集|'
-                      '点赞|五星|好评|会员|片头|片尾|工作室|出品|演播|后期制作|后期老师|编剧')
-
-
 def tail_sentences(cfg, y):
     """转写集尾。叠在音乐上的结束语容易被人声过滤漏掉，所以最后 45 秒不加过滤再识别一遍补漏。"""
     m = asr_model(cfg)
@@ -854,23 +548,6 @@ def llm_promo_tail(cfg, e, y, chat=False, prefilter=True):
             elif (q is None or qo < q) and len(y) / SR - qo <= cfg['llm'].get('max_cut', 900):
                 return qo, '开场白规则'
     return q, note
-
-
-GREET_RE = re.compile('大家好|哈喽|你们好|各位(听众|朋友|兄弟|小伙伴|书友)')
-
-
-def greet_back(sents, k):
-    """插话常以“大家好，我是某某，在此呢…”起头，这几句短、挨得紧，规则和大模型常把起点定在后面。
-    往前看至多 3 句短句，其中有问候语就从问候语剪。"""
-    best, j = k, k
-    for _ in range(3):
-        i = j - 1
-        if i < 0 or gap_before(sents, j) > 1.5 or len(PUNC.sub('', sents[i][2])) > 10:
-            break
-        j = i
-        if GREET_RE.search(sents[i][2]):
-            best = i
-    return best
 
 
 def _promo_inner(cfg, e, y, chat=False, prefilter=True):
