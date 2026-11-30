@@ -32,3 +32,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+      - name: 留一份安装包给发布到 PyPI 那一步
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  pypi:
+    # 发布到 PyPI（可信发布，不在仓库里存密码）。在仓库设置里把变量 PYPI_PUBLISH 设成 true 才会运行，
+    # 开启步骤见 docs/发布.md；没开时打标签只发 GitHub Release。
+    needs: release
+    if: vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
