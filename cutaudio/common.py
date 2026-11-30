@@ -219,7 +219,13 @@ def parse_episode(name, book_title=None):
         num = cn2int(m.group(1) or m.group(2))
         s = (s[:m.start()] + ' ' + s[m.end():])
     if book_title:
-        s = re.sub(r'[《「]?' + re.escape(book_title) + r'[》」]?', ' ', s, count=1)
+        bt = re.escape(book_title)
+        m = re.search(r'[《「]' + bt + r'([^》」]+)[》」]', s)
+        if m:
+            # 分卷的书：“《示例书Ⅰ初卷》”只去掉书名和书名号，卷名留在标题里
+            s = s[:m.start()] + ' ' + m.group(1).strip() + ' ' + s[m.end():]
+        else:
+            s = re.sub(r'[《「]?' + bt + r'[》」]?', ' ', s, count=1)
     if num is None:
         # 没有“第N集”：开头的数字（“012 古庙”“书名 012 古庙”），或前后都是空格/分隔符的 2~5 位数字
         m = re.match(r'^\s*(\d{1,5})(?!\d)[\s._\-、]*', s)
