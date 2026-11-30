@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0               # 要和上一个版本标签比较（依赖变化、全部提交）
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -28,10 +30,12 @@ jobs:
           pytest -q
       - name: 打包
         run: python -m build
+      - name: 写发版说明（CHANGELOG.md 里这一版那一节 + 依赖变化 + 全部提交；没写更新日志就失败）
+        run: python .github/scripts/release_notes.py "$GITHUB_REF_NAME" > release-notes.md
       - name: 创建 GitHub Release 并附上安装包
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file release-notes.md
       - name: 留一份安装包给发布到 PyPI 那一步
         uses: actions/upload-artifact@v4
         with:
