@@ -57,10 +57,13 @@ def main():
         print(__doc__); sys.exit(0 if args else 1)
     if args[0] in ('--version', '-V', 'version'):
         from importlib.metadata import PackageNotFoundError, version
-        try:
-            print(f"cutaudio v{version('cutaudio')}")
-        except PackageNotFoundError:
-            print('cutaudio（未安装版本，在代码仓库里运行）')
+        for dist in ('cutaudiobook', 'cutaudio'):      # PyPI 上的包名是 cutaudiobook
+            try:
+                print(f"cutaudio v{version(dist)}")
+                return
+            except PackageNotFoundError:
+                continue
+        print('cutaudio（未安装版本，在代码仓库里运行）')
         return
     parts, flags, pos = None, set(), []
     i = 0

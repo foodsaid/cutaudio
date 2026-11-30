@@ -311,7 +311,8 @@ def test_version_flag(capsys):
         cli.main()
     finally:
         sys.argv = old
-    assert capsys.readouterr().out.startswith('cutaudio')
+    out = capsys.readouterr().out
+    assert out.startswith('cutaudio v') and '未安装' not in out          # 装好的包（包名 cutaudiobook）认得出版本
 
 
 def test_review_page_lists_plays_and_cuts(book, tmp_path, monkeypatch):
