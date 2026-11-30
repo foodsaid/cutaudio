@@ -81,8 +81,10 @@ def build(cfg):
     for name, side, said in ((_j(cfg, 'verify_trim.json') or {}).get('bad') or []):
         must.append(dict(file=name, what=f'抽查时{side}还听得到固定的话：“{said}”', where=f'听{side} 15 秒',
                          how=f"ca cut {cfg['name']} 集数 时间段（剪掉残留的那几秒）"))
-    # 8. 和全书骨架对不上的头尾（已按逐集判断剪，一般没问题）
-    sk = _j(cfg, 'skeleton_cache.json') or {}
+    # 8. 和全书骨架对不上的头尾（已按逐集判断剪，一般没问题）；这本书结尾没有固定的话就不列
+    from .skeleton import load as load_skeleton
+    has_tail = bool((load_skeleton(cfg) or {}).get('tail_grams'))
+    sk = (_j(cfg, 'skeleton_cache.json') or {}) if has_tail else {}
     for idx, m in sk.items():
         if not isinstance(m, dict) or not idx.isdigit():
             continue

@@ -172,7 +172,7 @@ FRONT_RE = re.compile('片花|预告|序|前言|楔子|引子|简介|导读|开�
 
 
 SEQ_RE = re.compile(r'^(\d{2,6})[\s._\-、]+(?=\S)')
-LEAD_RE = re.compile(r'^(\d{1,6})[\s._\-、]+(?=\S)')
+LEAD_RE = re.compile(r'^(\d{1,6})(?:[\s._\-、]+|(?=[《「【]))(?=\S)')     # “12.标题”“12 标题”，或数字后面直接是书名号“12《书名》”
 
 
 def seq_prefixed(names):

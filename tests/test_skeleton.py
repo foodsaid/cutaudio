@@ -148,3 +148,17 @@ def test_spot_check_ignores_kept_announcement():
     hc = K.common_grams([K.norm('欢迎收听多人有声剧示例书某平台联合出品某主播团队制作第#集')] * 3)
     assert _left([(0.5, 4.0, '第十二集，老师愣住了，不知道这少年想说些什么')], hc, True) is None
     assert _left([(0.5, 4.0, '欢迎收听多人有声剧《示例书》，某平台联合出品')], hc, True)
+
+
+def test_side_without_fixed_words_is_not_checked(make_cfg):
+    """结尾一句例句都没学出来（只零星凑上几个字）：这本书结尾没有固定的话，不核对、不计数、报告里直说。"""
+    from cutaudio.common import jdump, wpath
+    cfg = make_cfg()
+    jdump(dict(n=30, head_grams=['欢迎收听', '迎收听示'], tail_grams=['谢谢大家'], head_examples=['欢迎收听示例书'], tail_examples=[]),
+          wpath(cfg, 'skeleton.json'))
+    sk = K.load(cfg)
+    assert sk['tail_grams'] == [] and sk['head_grams']
+    assert any('结尾没有每集都一样的话' in x for x in K.describe(sk))
+    row, cnt = _row(head_cut=21.0, head_how='片头（保留报幕）', flags=[]), Counter()
+    K.judge(cfg, _e(), row, dict(ta=None, ann=21.05, aq=20.98, tv=[], hv=[(21.4, 23.0)], has_tail=False), True, cnt)
+    assert '尾对不上' not in cnt and '结尾没有固定的话' in K.summary(cnt)

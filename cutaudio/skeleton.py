@@ -9,7 +9,7 @@ PUNC = re.compile(r'[\W_]+')
 NUM_TOKEN = re.compile(r'[0-9零〇一二两兩三四五六七八九十百千]+')
 G = 4                    # 用 4 个字的片段比较：容得下个别字听错
 SAMPLE = 30
-SV = 6                  # 骨架核对规则的版本：改了就加 1，已精修的书重跑时按新规则再核对一遍
+SV = 7                  # 骨架核对规则的版本：改了就加 1，已精修的书重跑时按新规则再核对一遍
 COMMON = 0.6             # 抽样里至少六成的集都有，才算骨架
 
 
@@ -273,7 +273,13 @@ def load(cfg):
     from .common import jload
     p = wpath(cfg, 'skeleton.json')
     sk = jload(p) if os.path.exists(p) else None
-    return sk if sk and (sk.get('tail_grams') or sk.get('head_grams')) else None
+    if not sk:
+        return None
+    # 一头连一句完整的例句都没学出来（只零星凑上几个字）：这本书这一头没有固定的话，不拿它核对
+    for side in ('head', 'tail'):
+        if not sk.get(f'{side}_examples'):
+            sk[f'{side}_grams'] = []
+    return sk if (sk.get('tail_grams') or sk.get('head_grams')) else None
 
 
 def ensure(cfg):
@@ -298,6 +304,9 @@ def describe(sk):
         out.append(f"本书骨架 开头：{sk['head_examples'][0]}")
     if sk.get('tail_examples'):
         out.append(f"本书骨架 结尾：{sk['tail_examples'][0]}")
+    for side, name in (('head', '开头'), ('tail', '结尾')):
+        if not sk.get(f'{side}_examples'):
+            out.append(f'本书{name}没有每集都一样的话，{name}照常逐集判断')
     return out
 
 
@@ -352,7 +361,7 @@ def apply(cfg, plan, eps, progress=True):
             continue
         if any(f in KEEP_FLAG for f in row['flags']):
             continue
-        judge(cfg, e, row, cache[str(e['idx'])], keep, cnt)
+        judge(cfg, e, row, dict(cache[str(e['idx'])], has_head=bool(sk['head_grams']), has_tail=bool(sk['tail_grams'])), keep, cnt)
     return dict(cnt)
 
 
@@ -369,7 +378,7 @@ def judge(cfg, e, row, m, keep, cnt):
         else:
             cnt['尾对上'] += 1
         row['flags'] = [f for f in row['flags'] if not TAIL_FLAG.search(f)]
-    else:
+    elif m.get('has_tail', True):
         cnt['尾对不上'] += 1
     # 开头（保留报幕：从“第 N 集”开口处开始）。句首量到了报幕开口处就以它为准：
     # 剪口前面还留着人声（片头最后一个词、主播的话）就补剪，剪进了报幕就退回开口处
@@ -398,7 +407,7 @@ def judge(cfg, e, row, m, keep, cnt):
         else:
             cnt['头对上'] += 1
         row['flags'] = _keep_head_flags(row['flags'])
-    else:
+    elif m.get('has_head', True):
         cnt['头对不上'] += 1
 
 
@@ -420,6 +429,6 @@ def summary(cnt):
     u = cnt.get('原样集去开场白结束语', 0)
     fix_t = cnt.get('尾补剪', 0) + cnt.get('尾恢复正文', 0)
     fix_h = cnt.get('头补剪', 0) + cnt.get('头恢复报幕', 0)
-    return (f"结尾 {t - cnt.get('尾对不上', 0)}/{t} 集对上（其中按结束语补剪 {fix_t} 集），"
-            f"开头 {h - cnt.get('头对不上', 0)}/{h} 集对上（其中按报幕、开场白补剪 {fix_h} 集）"
-            + (f"；片花、预告等 {u} 集也去掉了开场白、结束语" if u else ''))
+    tail = f"结尾 {t - cnt.get('尾对不上', 0)}/{t} 集对上（其中按结束语补剪 {fix_t} 集）" if t else '结尾没有固定的话，照常逐集判断'
+    head = f"开头 {h - cnt.get('头对不上', 0)}/{h} 集对上（其中按报幕、开场白补剪 {fix_h} 集）" if h else '开头没有固定的话，照常逐集判断'
+    return f'{tail}，{head}' + (f"；片花、预告等 {u} 集也去掉了开场白、结束语" if u else '')
