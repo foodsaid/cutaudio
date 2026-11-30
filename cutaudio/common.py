@@ -32,7 +32,8 @@ DEFAULTS = dict(
     target_bitrate='auto',        # 混合编码需要统一时的码率（kbps）
     # screen_model：先用快模型过一遍、有疑问的集再用 model 复查（auto = 本机有 large-v3-turbo 就用；'' 关闭）
     # threads：同时精修几集（显卡识别时别的线程做解码、规则判断、等大模型）
-    asr=dict(model='large-v3', device='cuda', compute_type='float16', screen_model='auto', threads=2),
+    # batched：实验性的批量识别（约快 1.4 倍，但断句不同，“开场白说完处”常认不出来），默认关闭
+    asr=dict(model='large-v3', device='cuda', compute_type='float16', screen_model='auto', threads=2, batched=False),
     llm=dict(enabled=False, model='qwen3.5:9b', url='http://localhost:11434', max_cut=900),
 )
 

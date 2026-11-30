@@ -386,3 +386,18 @@ def test_end_more_listens_to_last_seconds(monkeypatch):
     got = R.end_more({}, y, 30.0)
     assert got and '请听下集' in got[0][2] and abs(calls[0] - 15.3) < 0.01
     assert R.end_more({}, y, 43.0) == []                     # 只剩 2 秒：不必再听
+
+
+def test_batched_asr_is_opt_in(monkeypatch):
+    """批量识别默认关闭：不开时走原来的逐段识别；开了且做人声过滤时才换成批量。"""
+    from cutaudio import asr as A
+
+    class Model:
+        def transcribe(self, x, **kw):
+            return iter(()), None
+    m = Model()
+    monkeypatch.setattr(A, 'asr_model', lambda cfg: m)
+    run, kw = A._engine({'asr': {}}, dict(vad_filter=True))
+    assert run == m.transcribe and kw == dict(vad_filter=True)
+    run, kw = A._engine({'asr': {'batched': True}}, dict(vad_filter=False))
+    assert run == m.transcribe                                   # 不做人声过滤：批量识别不适用，照旧

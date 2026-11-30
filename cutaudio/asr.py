@@ -90,16 +90,34 @@ def vad(x, min_sil=120):
     return [(t['start'] / SR, t['end'] / SR) for t in ts]
 
 
+_batched = {}
+
+
+def _engine(cfg, kw):
+    """识别用哪个：配置 asr.batched: true 且要做人声过滤时，用批量识别（先按人声切块、几块一起送显卡，约快 2 倍；
+    识别出的文字和逐段识别略有不同，默认关闭）；否则逐段识别。"""
+    m = asr_model(cfg)
+    if not (cfg.get('asr') or {}).get('batched') or not kw.get('vad_filter'):
+        return m.transcribe, kw
+    from faster_whisper import BatchedInferencePipeline
+    with _lock:
+        if id(m) not in _batched:
+            _batched[id(m)] = BatchedInferencePipeline(model=m)
+    kw = {k: v for k, v in kw.items() if k != 'vad_filter'}
+    return (lambda x, **k: _batched[id(m)].transcribe(x, batch_size=16, **k)), kw
+
+
 def asr_segments(cfg, x, words=True, **kw):
     """语音识别，返回段列表。faster-whisper 在个别音频上对齐逐字时间会内部出错（IndexError 等），
     这时改为不要逐字时间再识别一次，用整段的时间代替，不让一集的问题中断整本书。"""
+    run, kw = _engine(cfg, kw)
     if words:
         try:
-            segs, _ = asr_model(cfg).transcribe(x, language='zh', word_timestamps=True, **kw)
+            segs, _ = run(x, language='zh', word_timestamps=True, **kw)
             return list(segs)
         except (IndexError, ValueError, RuntimeError):
             pass
-    segs, _ = asr_model(cfg).transcribe(x, language='zh', word_timestamps=False, **kw)
+    segs, _ = run(x, language='zh', word_timestamps=False, **kw)
     return list(segs)
 
 
