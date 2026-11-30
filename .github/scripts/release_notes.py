@@ -81,7 +81,7 @@ def main():
         body += ['', f'### 全部提交（{prev}..{tag}）', '', log or '（无）']
         body += ['', f'完整对比：https://github.com/foodsaid/cutaudio/compare/{prev}...{tag}']
     if tuple(int(x) for x in re.findall(r'\d+', version)[:3]) >= (0, 4, 0):        # 0.4.0 起发到 PyPI
-        body += ['', f'安装：`uv tool install "cutaudiobook[gpu]=={version}"` 或 `pip install "cutaudiobook[gpu]=={version}"`'
+        body += ['', f'安装：`uv tool install --python 3.13 "cutaudiobook[gpu]=={version}"` 或 `pip install "cutaudiobook[gpu]=={version}"`'
                  '（没有 NVIDIA 显卡就去掉 `[gpu]`），命令是 `cutaudio` / `ca`。']
     else:
         body += ['', '这个版本只在 GitHub 发布：安装包在下面的附件里；从 0.4.0 起可以 `pip install cutaudiobook`。']

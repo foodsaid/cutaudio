@@ -32,7 +32,7 @@
 
 ## 环境要求
 
-- Python 3.10~3.14；ffmpeg 不用另装（随依赖自带）。
+- Python 3.10~3.14（语音识别用的 onnxruntime 还没有 3.15 的安装包；机器上默认是 3.15 时，安装命令里加 `--python 3.13`）；ffmpeg 不用另装（随依赖自带）。
 - 推荐 NVIDIA 显卡（语音识别快很多）；没有显卡会自动改用 CPU，可以用但很慢。
 - 磁盘：语音识别模型约 4.6 GB；每本书处理时还需要约原书 2.5 倍的临时空间。
 - 可选：[Ollama](https://ollama.com) 和一个本机大模型（默认 `qwen3.5:9b`），用来判断规则定不了的主播插话。
@@ -42,14 +42,14 @@
 
 ```bash
 git clone https://github.com/foodsaid/cutaudio.git && cd cutaudio
-uv tool install ".[gpu]"      # 装成全局命令 cutaudio / ca；没有 NVIDIA 显卡就去掉 [gpu]
+uv tool install --python 3.13 ".[gpu]"      # 装成全局命令 cutaudio / ca；没有 NVIDIA 显卡就去掉 [gpu]
 ca models                     # 联网时运行一次，下载语音识别模型，之后完全离线
 ```
 
 也可以从 PyPI 装（包名是 `cutaudiobook`，装好后的命令仍是 `cutaudio` / `ca`）：
 
 ```bash
-pip install "cutaudiobook[gpu]"   # 或 uv tool install "cutaudiobook[gpu]"；没有 NVIDIA 显卡就去掉 [gpu]
+pip install "cutaudiobook[gpu]"   # 或 uv tool install --python 3.13 "cutaudiobook[gpu]"；没有 NVIDIA 显卡就去掉 [gpu]
 ```
 
 不用 uv 也行：`python -m venv .venv && .venv/bin/pip install -e ".[gpu]"`，之后用 `.venv/bin/ca`。
