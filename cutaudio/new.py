@@ -151,7 +151,7 @@ def run_new(book_dir, parts='auto', episodes=False, force=False, hint=True):
     title = info['title']
     if os.path.exists(cfg_path) and not force:
         raise SystemExit(f'配置已存在：{cfg_path}\n（确认要重新生成就加 --force）')
-    rel = os.path.relpath(book_dir, root)
+    rel = os.path.relpath(book_dir, root).replace(os.sep, '/')     # 配置里一律写正斜杠：Windows 的反斜杠在 YAML 双引号里是转义符
     os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
     src, inherited = same_narrator_settings(os.path.dirname(cfg_path), info.get('narrator'))
     text = TEMPLATE.format(input=rel, title=yq(title), author=yq(info.get('author')),

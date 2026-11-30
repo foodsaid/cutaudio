@@ -55,13 +55,13 @@ def resolve_target(arg, want='any'):
     arg = os.path.expanduser(arg.strip().rstrip('/\\'))
     ok = {'dir': os.path.isdir, 'config': os.path.isfile}.get(want, os.path.exists)
     if ok(arg):
-        return arg
+        return os.path.normpath(arg)
     root = data_root()
     tries = [arg] if os.path.isabs(arg) else [os.path.join(root, arg), os.path.join(root, 'books', arg),
                                               os.path.join(root, 'configs', arg), os.path.join(root, 'configs', arg + '.yaml')]
     for p in tries:
         if ok(p):
-            return p
+            return os.path.normpath(p)          # Windows 上 books/书名 拼出来是正反斜杠混着的
     base = os.path.basename(arg)
     pools = {'dir': ['books'], 'config': ['configs']}.get(want, ['books', 'configs'])
     found = []
@@ -74,7 +74,7 @@ def resolve_target(arg, want='any'):
     books = [p for p in found if os.path.isdir(p)]
     found = books if want != 'config' and books else found
     if len(found) == 1:
-        return found[0]
+        return os.path.normpath(found[0])
     msg = [f'找不到：{arg}']
     if len(found) > 1:
         msg += ['对上了好几个，请写得更完整：'] + [f'  {os.path.relpath(p, root)}' for p in found]
