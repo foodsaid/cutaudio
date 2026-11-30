@@ -193,7 +193,7 @@ wheels = [
 ]
 
 [[package]]
-name = "cutaudio"
+name = "cutaudiobook"
 version = "0.3.0"
 source = { editable = "." }
 dependencies = [

@@ -46,7 +46,13 @@ uv tool install ".[gpu]"      # 装成全局命令 cutaudio / ca；没有 NVIDIA
 ca models                     # 联网时运行一次，下载语音识别模型，之后完全离线
 ```
 
-不用 uv 也行：`python -m venv .venv && .venv/bin/pip install -e ".[gpu]"`，之后用 `.venv/bin/pa`。
+也可以从 PyPI 装（包名是 `cutaudiobook`，装好后的命令仍是 `cutaudio` / `ca`）：
+
+```bash
+pip install "cutaudiobook[gpu]"   # 或 uv tool install "cutaudiobook[gpu]"；没有 NVIDIA 显卡就去掉 [gpu]
+```
+
+不用 uv 也行：`python -m venv .venv && .venv/bin/pip install -e ".[gpu]"`，之后用 `.venv/bin/ca`。
 
 ## 快速开始
 
