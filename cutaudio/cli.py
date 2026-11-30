@@ -13,6 +13,8 @@
   cutaudio scan | analyze | refine | verify  configs/书名.yaml       分步执行
   cutaudio export configs/书名.yaml [--merge] [--parts N] [--force]   只重新导出：只重写内容有变化的文件/卷
                    （--merge / --parts 导出成 m4b 分卷；--force 全部重写）
+  cutaudio ui     书名 [--port=8765] [--no-browser]   在本机开核对网页：列出要核对的地方，试听成品和原文件剪口前后，
+                   听准了点一下就剪（等于 ca cut，只重写这一个文件）。只有本机能打开
   cutaudio listen 书名 [集数,集数...]   把剪口拼成一个“试听串烧.m4a”，滴一声就是剪口，几十集几分钟听完
   cutaudio review 书名 [集数,集数...]   生成核对清单（切点附近带时间的转写）
   cutaudio cut    书名 [集数 时间段 ...]   剪掉听到的不对的地方（旧名 fix 也能用），只重写改到的文件
@@ -110,6 +112,11 @@ def main():
     cfg = load_config(resolve_target(pos[1], 'config'))
     if '--merge' in flags:
         cfg['_merge'] = True
+    if cmd == 'ui':
+        from .ui import serve
+        port = int(next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--port=')), 8765))
+        serve(cfg, port, open_browser='--no-browser' not in flags)
+        return
     if cmd in ('cut', 'fix', 'keep'):    # fix 是旧名字，照样能用；keep 写的是要留下的段
         from .review import keep_tokens, run_fix
         t = time.time()

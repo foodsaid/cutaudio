@@ -312,3 +312,37 @@ def test_version_flag(capsys):
     finally:
         sys.argv = old
     assert capsys.readouterr().out.startswith('cutaudio')
+
+
+def test_review_page_lists_plays_and_cuts(book, tmp_path, monkeypatch):
+    """核对网页：列出要核对的地方、给出试听片段、点一下就剪（只重写这一个文件）。"""
+    import json as _json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from cutaudio import auto, scan
+    from cutaudio.common import load_config
+    from cutaudio.ui import make_handler
+    monkeypatch.setattr(auto, 'check_ollama', lambda cfg: (True, 'Ollama 就绪'))
+    zero_middle(book / '0003-第002集 标题2.m4a')                   # 造一处要核对的：原始文件缺数据
+    auto.run_auto(os.fspath(book), yes=True)
+    cfg = load_config(os.fspath(tmp_path / 'configs' / '测试书.yaml'))
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(cfg))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{srv.server_address[1]}'
+    try:
+        assert '要核对的地方' in urllib.request.urlopen(base + '/').read().decode('utf-8')
+        xs = _json.loads(urllib.request.urlopen(base + '/items').read())
+        it = next(x for x in xs if '0003-第002集' in x['file'])
+        assert it['level'] == '要看' and it['num'] == 2 and it['playable']
+        r = urllib.request.urlopen(f"{base}/clip?num=2&w=out&part=head")
+        assert r.headers['Content-Type'] == 'audio/wav' and len(r.read()) > SR
+        out = tmp_path / 'output' / '测试书' / '0003-第002集 标题2.m4a'
+        other = tmp_path / 'output' / '测试书' / '0004-第003集 标题3.m4a'
+        before, t_other = scan.probe(os.fspath(out))['dur'], other.stat().st_mtime
+        req = urllib.request.Request(base + '/cut', data=_json.dumps({'num': 2, 'tokens': ['0:20-0:30']}).encode(), method='POST')
+        urllib.request.urlopen(req).read()
+        assert scan.probe(os.fspath(out))['dur'] == pytest.approx(before - 10, abs=0.5)
+        assert other.stat().st_mtime == t_other                     # 别的文件不动
+    finally:
+        srv.shutdown()

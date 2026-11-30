@@ -19,7 +19,8 @@ def _j(cfg, fn):
 
 
 def build(cfg):
-    """返回 (要看的, 可以不听的)，每项 dict(file, what, where, how)；file 为空表示整本书的事。"""
+    """返回 (要看的, 可以不听的)，每项 dict(file, what, where, how)，能对上某一集的还有 num（集数）、part（head/tail）；
+    file 为空表示整本书的事。"""
     scan = _j(cfg, 'scan.json') or {}
     eps = scan.get('episodes') or []
     plan = {p['idx']: p for p in (_j(cfg, 'plan.json') or [])}
@@ -40,7 +41,7 @@ def build(cfg):
         d = e.get('damage')
         if d:
             sp = d['spans'][0] if d.get('spans') else (0, 0)
-            must.append(dict(file=e['file'], what=f"原始文件缺数据 {mmss(d['lost'])}（多为下载不完整）",
+            must.append(dict(num=e['num'], file=e['file'], what=f"原始文件缺数据 {mmss(d['lost'])}（多为下载不完整）",
                              where=f'原始文件 {mmss(sp[0])} 起', how='重新下载这个文件、同名替换后再运行同一条命令'))
     # 3. 长度明显不对
     act = [p for p in plan.values() if '保留原样' not in p['flags']]
@@ -49,10 +50,10 @@ def build(cfg):
         for p in act:
             e = by_idx.get(p['idx'])
             if e and med > 300 and p['dur'] < 0.35 * med:
-                must.append(dict(file=e['file'], what=f"只有 {p['dur'] / 60:.1f} 分钟，全书一般 {med / 60:.0f} 分钟",
+                must.append(dict(num=e['num'], file=e['file'], what=f"只有 {p['dur'] / 60:.1f} 分钟，全书一般 {med / 60:.0f} 分钟",
                                  where='整个文件', how='可能下载不完整，也可能是预告、花絮；听一下'))
             elif e and med > 300 and p['dur'] > 2.5 * med:
-                maybe.append(dict(file=e['file'], what=f"有 {p['dur'] / 60:.0f} 分钟，全书一般 {med / 60:.0f} 分钟",
+                maybe.append(dict(num=e['num'], file=e['file'], what=f"有 {p['dur'] / 60:.0f} 分钟，全书一般 {med / 60:.0f} 分钟",
                                   where='整个文件', how='可能是几集合在一个文件里；内容连着就不用管'))
     # 4. 集数核对（混进别的书、顺序颠倒）
     integ = _j(cfg, 'integrity.json') or {}
@@ -68,6 +69,7 @@ def build(cfg):
         if x.get('prio'):
             e = next((e for e in eps if int(e['num']) == int(x['num'])), None)
             (must if x['prio'] != A.LOW else maybe).append(dict(
+                num=int(x['num']), part=x['part'],
                 file=e['file'] if e else f"第 {int(x['num'])} 集", what=f"{A.PART[x['part']]}{A.VERDICT[x['verdict']]}（{x.get('reason') or ''}）",
                 where=x['listen'], how=x['fix'] or '听了没问题就不用管'))
     # 6. 剪切结果时长不对
@@ -88,7 +90,7 @@ def build(cfg):
         if not e or not p or '保留原样' in p['flags']:
             continue
         if m.get('ta') is None:
-            maybe.append(dict(file=e['file'], what='结尾没认出全书固定的结束语（可能本来就没有）', where='听最后 30 秒',
+            maybe.append(dict(num=e['num'], part='tail', file=e['file'], what='结尾没认出全书固定的结束语（可能本来就没有）', where='听最后 30 秒',
                               how=f"还有广告：ca cut {cfg['name']} {int(e['num'])} 分:秒-"))
     return must, maybe
 
