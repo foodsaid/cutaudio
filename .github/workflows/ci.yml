@@ -4,16 +4,22 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1"          # 每周一：另外用各依赖的最新版跑一遍（PyPI 用户装到的是最新版）
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+# 第三方 Actions 一律固定到 commit SHA（标签可以被改指向），后面注释写的是对应版本；Dependabot 会提升级
 jobs:
   test:
+    # 按 uv.lock 锁定的版本测：上游发新版不会让 CI 无缘无故变红，测的也正是锁定的版本
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -27,19 +33,37 @@ jobs:
           - os: macos-latest
             python: "3.12"
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: 安装（CPU 版，不装显卡库）
-        run: pip install -e ".[dev]"
+          enable-cache: true
+      - name: 安装（按 uv.lock 锁定的版本；CPU 版，不装显卡库）
+        run: uv sync --locked --extra dev
       - name: 静态检查（语法错误、未定义的名字、没用到的导入）
-        run: ruff check .
+        run: uv run --no-sync ruff check .
       - name: 测试（单元测试 + 合成音频全流程）
-        run: pytest -q
+        run: uv run --no-sync pytest -q
         env:
           PYTHONUTF8: "1"
       - name: 命令行入口可用
-        run: cutaudio --help
+        run: uv run --no-sync cutaudio --help
+
+  latest-deps:
+    # 定时任务：不按锁定版本，装各依赖的最新版测一遍，提前发现上游的不兼容（失败了就该升级 uv.lock 或修代码）
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv sync --upgrade --extra dev
+      - run: uv run --no-sync pytest -q
+        env:
+          PYTHONUTF8: "1"

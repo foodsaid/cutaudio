@@ -207,3 +207,10 @@ def transcribe_long(cfg, x):
             segs += got
     segs.sort(key=lambda z: z[0])
     return [(a, b, t) for a, b, t, _ in segs], [w for z in segs for w in z[3]]
+
+
+def download_models():
+    """cutaudio models：联网下载语音识别模型 large-v3 和快模型 large-v3-turbo，之后可完全离线。"""
+    from faster_whisper.utils import download_model
+    for m in ('large-v3', 'large-v3-turbo'):
+        print(f'{m} -> {download_model(m)}')

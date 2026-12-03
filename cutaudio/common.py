@@ -498,3 +498,158 @@ def src_to_play(p, s):
             return acc + s - a
         acc += b - a
     return None
+
+
+# ---------- 同一本书同时只能有一个命令在改 ----------
+
+class BookBusy(Exception):
+    """这本书正被另一个命令处理（比如 ca ui 开着时又运行了 ca auto）。"""
+
+
+_held = {}                      # 本进程已持有的锁：路径 -> [文件, 次数]（同一进程里嵌套调用不算冲突）
+_held_lock = threading.Lock()
+
+
+def _try_lock(f):
+    if sys.platform == 'win32':
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(f):
+    try:
+        if sys.platform == 'win32':
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def book_lock(cfg, what):
+    """work/书名/.lock：同一本书同时只让一个命令写 plan.json、人工修正.csv、成品。拿不到就抛 BookBusy，不等。
+    用的是操作系统的文件锁：进程退出（包括被杀）时自动释放，不会留下“死锁”。"""
+    path = os.path.join(cfg['work'], '.lock')
+    with _held_lock:
+        if path in _held:
+            _held[path][1] += 1
+            mine = True
+        else:
+            mine = False
+    if mine:
+        try:
+            yield
+        finally:
+            with _held_lock:
+                _held[path][1] -= 1
+        return
+    os.makedirs(cfg['work'], exist_ok=True)
+    f = open(path, 'a+', encoding='utf-8')
+    try:
+        _try_lock(f)
+    except OSError:
+        who = ''
+        try:
+            with open(path, encoding='utf-8') as r:
+                who = r.read().strip()
+        except OSError:
+            pass
+        f.close()
+        raise BookBusy(f"《{cfg['name']}》正在被另一个命令处理" + (f'（{who}）' if who else '') + '，等它做完再运行')
+    try:
+        if sys.platform != 'win32':          # Windows 锁住的字节别的进程读不了，就不写说明了
+            f.seek(0)
+            f.truncate()
+            f.write(f'进程 {os.getpid()}，{what}，{time_tag()[1:]} 开始')
+            f.flush()
+        with _held_lock:
+            _held[path] = [f, 1]
+        yield
+    finally:
+        with _held_lock:
+            _held.pop(path, None)
+        _unlock(f)
+        f.close()
+
+
+# ---------- 日志文件：终端看到的同时写进 work/书名/run.log ----------
+
+class _LogTee:
+    """把写到终端的内容一行一行同时记进日志（带时间）。"""
+    def __init__(self, base, log, level):
+        self.base, self.log, self.level, self.part = base, log, level, ''
+
+    def write(self, s):
+        n = self.base.write(s)
+        self.part += s
+        while '\n' in self.part:
+            line, self.part = self.part.split('\n', 1)
+            if line.strip():
+                self.log.log(self.level, line)
+        return n
+
+    def flush(self):
+        self.base.flush()
+
+    def __getattr__(self, k):
+        return getattr(self.base, k)
+
+
+LOG_NAME = 'run.log'
+_active_logs = []
+
+
+def log_detail(text):
+    """只写进日志文件、不打到终端的详细信息（比如出错时的完整 traceback）。"""
+    for lg in list(_active_logs):
+        lg.warning(text.rstrip())
+
+
+@contextlib.contextmanager
+def book_log(cfg, what):
+    """这一段时间里打印到终端的内容（和报错的完整信息）同时写进 work/书名/run.log；超过 5 MB 换新文件，留 3 份旧的。
+    跑了几个小时出错时，原因不会滚出屏幕就找不到了。"""
+    import logging
+    from logging.handlers import RotatingFileHandler
+    path = os.path.join(cfg['work'], LOG_NAME)
+    log = logging.getLogger(f'cutaudio.book.{id(cfg)}')
+    log.propagate = False
+    log.setLevel(logging.INFO)
+    h = RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8')
+    h.setFormatter(logging.Formatter('%(asctime)s %(levelname).1s %(message)s', '%Y-%m-%d %H:%M:%S'))
+    log.addHandler(h)
+    old_out, old_err = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = _LogTee(old_out, log, logging.INFO), _LogTee(old_err, log, logging.WARNING)
+    log.info(f'===== {what}（cutaudio {version()}）=====')
+    _active_logs.append(log)
+    try:
+        yield log
+    except BaseException as ex:
+        if not isinstance(ex, (SystemExit, KeyboardInterrupt)):
+            log.exception(f'出错：{type(ex).__name__}: {ex}')
+        elif isinstance(ex, KeyboardInterrupt):
+            log.warning('被中断（Ctrl+C）')
+        raise
+    finally:
+        _active_logs.remove(log)
+        sys.stdout, sys.stderr = old_out, old_err
+        log.removeHandler(h)
+        h.close()
+
+
+def version():
+    from importlib.metadata import PackageNotFoundError, version as v
+    for dist in ('cutaudiobook', 'cutaudio'):      # PyPI 上的包名是 cutaudiobook
+        try:
+            return v(dist)
+        except PackageNotFoundError:
+            continue
+    return '未安装版本'

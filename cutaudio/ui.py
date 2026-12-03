@@ -83,10 +83,14 @@ def clip(cfg, num, which, part):
 
 def apply_cut(cfg, num, tokens):
     """等于运行 ca cut 书名 集数 tokens…，返回打印出来的内容。"""
+    from .common import BookBusy, book_lock
     from .review import run_fix
     with _lock, capture_output() as buf:      # 只截这个线程打印的内容，不影响别的线程和终端
         try:
-            run_fix(cfg, [str(num)] + tokens)
+            with book_lock(cfg, 'ca ui 剪切'):       # 只在剪的这一下锁住这本书：这时有 ca auto / ca cut 在跑就先不剪
+                run_fix(cfg, [str(num)] + tokens)
+        except BookBusy as ex:
+            print(f'没有改：{ex}')
         except SystemExit as ex:
             print(f'没有改：{ex}')
         except Exception as ex:

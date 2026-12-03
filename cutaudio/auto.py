@@ -426,16 +426,25 @@ def write_report(cfg, info, t0):
             '对调 ' + '、'.join(f'第 {a}/{b} 集' for a, b in cfg.get('swap') or []) if cfg.get('swap') else '') if x))
     lines += ['', '成品：']
     if trim:
-        have = [o for o in outs if os.path.exists(o['file'])]
+        have = [o for o in outs if os.path.exists(o['file']) and not o.get('err')]
         lines.append(f"  {len(have)} 个文件，和原始文件同名、同格式（不转码），共 {sum(o['want'] for o in have) / 3600:.1f} 小时、"
                      f"{sum(os.path.getsize(o['file']) for o in have) / 1e9:.2f} GB，在 {cfg['output']}")
+        failed = [o for o in outs if o.get('err')]
+        if failed:
+            lines.append(f"  剪切失败 {len(failed)} 个（见“需要核对.txt”，再运行一次会重试）：" +
+                         '、'.join(os.path.basename(o['file']) for o in failed[:10]) + ('…' if len(failed) > 10 else ''))
+        unread = (jload(wpath(cfg, 'scan.json')).get('unreadable') or [])
+        if unread:
+            lines.append(f"  读不了、没放进成品的原始文件 {len(unread)} 个：" + '、'.join(u['file'] for u in unread[:10]) +
+                         ('…' if len(unread) > 10 else ''))
     else:
         lines += [f"  {os.path.basename(o['file'])}  {o['chapters']} 集  {o['hours']:.1f} 小时  "
                   f"{os.path.getsize(o['file']) / 1e9:.2f} GB" for o in outs if os.path.exists(o['file'])]
     if cfg['export_episodes'] and not trim:
         lines.append(f"  逐集文件：{os.path.join(cfg['output'], '合并', '逐集')}")
     lines += ['', '各步用时：'] + [f'  {k} {v_ / 60:.1f} 分钟' for k, v_ in info['times'].items()]
-    lines += [f'  合计 {(time.time() - t0) / 60:.1f} 分钟', '', '之后想调整：',
+    from .common import LOG_NAME
+    lines += [f'  合计 {(time.time() - t0) / 60:.1f} 分钟', f"  完整日志：{os.path.join(cfg['work'], LOG_NAME)}", '', '之后想调整：',
               (f"  想合并成 m4b 分卷：cutaudio auto {cfg['name']} --merge（放在 合并/ 文件夹，不动现在的成品）" if trim else
                f"  换分卷数：ca export {cfg['name']} --merge --parts N（1~20）"),
               f"  先听剪口：cutaudio listen {cfg['name']}（把待核对的集的剪口拼成一个试听文件，滴一声就是剪口）",
@@ -480,6 +489,22 @@ def run_auto(target, parts=None, episodes=False, yes=False, allow_damaged=False,
            if merge_mode(cfg) else '逐个修剪（文件名不变、不转码，中途不打断）')
     print(f"   《{b.get('title') or cfg['name']}》 作者 {b.get('author') or '?'}  演播 {b.get('narrator') or '?'}  成品：{how}")
 
+    from .common import BookBusy, LOG_NAME, book_lock, book_log
+    try:
+        lock = book_lock(cfg, 'ca auto')
+        lock.__enter__()
+    except BookBusy as ex:
+        print(f'\n■ 已停止：{ex}')
+        sys.exit(2)
+    try:
+        with book_log(cfg, f'ca auto {cfg["name"]}'):
+            print(f"   完整日志：{os.path.join(cfg['work'], LOG_NAME)}")
+            _steps(cfg, info, ask, t0, target, parts, N)
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _steps(cfg, info, ask, t0, target, parts, N):
     def step(i, name, title, fn):
         banner(i, N, title)
         t = time.time()
@@ -491,6 +516,8 @@ def run_auto(target, parts=None, episodes=False, yes=False, allow_damaged=False,
             log = wpath(cfg, 'auto_error.log')
             with open(log, 'w', encoding='utf-8') as f:
                 traceback.print_exc(file=f)
+            from .common import log_detail
+            log_detail(f'{title}出错，完整信息：\n' + traceback.format_exc())
             raise Stop(f'{title}出错：{type(ex).__name__}: {ex}\n   详细信息在 {log}')
         info['times'][name] = time.time() - t
         return r
@@ -644,7 +671,7 @@ def run_queue(targets, **kw):
     path = os.path.join(data_root(), '排队结果.txt')
     with open(path, 'w', encoding='utf-8') as f:
         f.write(time.strftime('%Y-%m-%d %H:%M') + '\n' + text + '\n')
-    print(f'已保存：{path}')
+    print(f'已保存：{path}（每本书的完整日志在 work/书名/run.log）')
     return results
 
 

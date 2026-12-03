@@ -5,42 +5,59 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+# 默认什么权限都不给；每个 job 只拿自己要用的。跑测试、打包的 job 只能读仓库，
+# 依赖万一被投毒，也拿不到能改仓库或 Release 的令牌
+permissions: {}
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           fetch-depth: 0               # 要和上一个版本标签比较（依赖变化、全部提交）
-      - uses: actions/setup-python@v6
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           python-version: "3.12"
       - name: 标签必须和 pyproject.toml 里的版本一致
         run: |
-          v=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          v=$(uv run --no-project python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           test "v$v" = "$GITHUB_REF_NAME" || { echo "标签 $GITHUB_REF_NAME 与版本 $v 不一致"; exit 1; }
-      - name: 发布前先过一遍检查和测试
+      - name: 发布前先过一遍检查和测试（按 uv.lock 锁定的版本）
         run: |
-          pip install -e ".[dev]" build
-          ruff check .
-          pytest -q
+          uv sync --locked --extra dev
+          uv run --no-sync ruff check .
+          uv run --no-sync pytest -q
       - name: 打包
-        run: python -m build
+        run: uv build
       - name: 写发版说明（CHANGELOG.md 里这一版那一节 + 依赖变化 + 全部提交；没写更新日志就失败）
-        run: python .github/scripts/release_notes.py "$GITHUB_REF_NAME" > release-notes.md
+        run: uv run --no-project python .github/scripts/release_notes.py "$GITHUB_REF_NAME" > release-notes.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dist
+          path: |
+            dist/
+            release-notes.md
+
+  release:
+    # 只有这一步能写仓库（创建 Release），而且不运行任何第三方依赖的代码
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
       - name: 创建 GitHub Release 并附上安装包
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file release-notes.md
-      - name: 留一份安装包给发布到 PyPI 那一步
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist/
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md
 
   pypi:
     # 发布到 PyPI（可信发布，不在仓库里存密码）。在仓库设置里把变量 PYPI_PUBLISH 设成 true 才会运行，
@@ -52,8 +69,9 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: 只发安装包（发版说明不上传）
+        run: rm -f release-notes.md
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3

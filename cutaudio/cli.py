@@ -35,8 +35,12 @@
 每集默认从“第N集（+标题）”开口处开始，前面的片头、主播插话剪掉；想连报幕也剪掉、直接从正文开始，
 在书的配置里写一行 announcement: cut（改了以后再运行 auto，不用重新语音识别）
 （在代码仓库里不安装也能用：uv run ca …）"""
-import sys, time
-from .common import load_config, resolve_target
+import argparse
+import difflib
+import sys
+import time
+
+from .common import BookBusy, book_lock, book_log, load_config, resolve_target, version
 
 
 def parse_parts(v):
@@ -44,7 +48,106 @@ def parse_parts(v):
         return v
     if v.isdigit() and 1 <= int(v) <= 20:
         return int(v)
-    raise SystemExit(f'--parts 只能是 1~20 或 auto，收到的是 {v!r}')
+    raise argparse.ArgumentTypeError(f'--parts 只能是 1~20 或 auto，收到的是 {v!r}')
+
+
+def parse_port(v):
+    if v.isdigit() and 0 < int(v) < 65536:
+        return int(v)
+    raise argparse.ArgumentTypeError(f'--port 要写 1~65535 的数字，收到的是 {v!r}')
+
+
+_ZH = [('unrecognized arguments', '不认识的参数'), ('the following arguments are required', '缺少参数'),
+       ('expected one argument', '后面要跟一个值'), ('invalid choice', '没有这个命令'), ('argument ', '参数 ')]
+
+
+class Parser(argparse.ArgumentParser):
+    """出错时用中文说明，写错的开关提示最接近的正确写法（例如 --marge → --merge），并且直接退出，不按默认值跑下去。"""
+    def error(self, message):
+        for a, b in _ZH:
+            message = message.replace(a, b)
+        known = [o for a in self._actions for o in a.option_strings if o.startswith('--')]
+        bad = [w for w in message.replace(':', ' ').split() if w.startswith('--')]
+        hint = ''.join(f'\n  {b} 是不是要写 {m[0]}？' for b in bad if b not in known
+                       for m in [difflib.get_close_matches(b, known, 1, 0.6)] if m)
+        self.exit(2, f'{self.prog}：{message}{hint}\n（看用法：cutaudio --help）\n')
+
+
+# 每个命令认哪些开关。写了不认识的开关就报错退出（以前会被悄悄忽略，按默认方式跑完）
+COMMANDS = {
+    'auto':    dict(pos=[('targets', '+', '书的文件夹/书名，可以写几本，或“全部”')],
+                    flags=['yes', 'merge', 'parts', 'episodes', 'allow-damaged']),
+    'new':     dict(pos=[('target', None, '书的文件夹')], flags=['parts', 'episodes', 'force']),
+    'run':     dict(pos=[('target', None, '书名或配置文件')], flags=['parts', 'merge', 'force']),
+    'scan':    dict(pos=[('target', None, '书名或配置文件')], flags=['merge']),
+    'analyze': dict(pos=[('target', None, '书名或配置文件')], flags=['merge']),
+    'refine':  dict(pos=[('target', None, '书名或配置文件')], flags=['merge']),
+    'verify':  dict(pos=[('target', None, '书名或配置文件')], flags=['merge']),
+    'export':  dict(pos=[('target', None, '书名或配置文件')], flags=['merge', 'parts', 'force']),
+    'ui':      dict(pos=[('target', None, '书名')], flags=['port', 'no-browser']),
+    'listen':  dict(pos=[('target', None, '书名'), ('nums', '?', '集数,集数…')], flags=['merge']),
+    'review':  dict(pos=[('target', None, '书名'), ('nums', '?', '集数,集数…')], flags=['merge']),
+    'cut':     dict(pos=[('target', None, '书名'), ('tokens', '*', '集数 时间段 …')], flags=['parts', 'force', 'merge']),
+    'fix':     dict(pos=[('target', None, '书名'), ('tokens', '*', '集数 时间段 …')], flags=['parts', 'force', 'merge']),
+    'keep':    dict(pos=[('target', None, '书名'), ('tokens', '*', '集数 时间段 …')], flags=['parts', 'force', 'merge']),
+    'models':  dict(pos=[], flags=[]),
+    'clean':   dict(pos=[('targets', '+', '书名，或“全部”')], flags=[]),
+}
+FLAGS = {
+    'yes':           dict(action='store_true', help='不提问，全部按默认答案走'),
+    'merge':         dict(action='store_true', help='这次合并成 m4b'),
+    'parts':         dict(type=parse_parts, metavar='N', help='合并时分几卷：1~20 或 auto（写了就是合并方式）'),
+    'episodes':      dict(action='store_true', help='合并时另外导出逐集文件'),
+    'allow-damaged': dict(action='store_true', help='原始文件不完整也继续合并'),
+    'force':         dict(action='store_true', help='全部重写 / 覆盖已有配置'),
+    'port':          dict(type=parse_port, default=8765, help='核对网页的端口（默认 8765）'),
+    'no-browser':    dict(action='store_true', help='不自动打开浏览器'),
+}
+VALUED = {'--parts', '--port'}
+
+
+def build_parser():
+    p = Parser(prog='cutaudio', add_help=False)
+    sub = p.add_subparsers(dest='cmd', parser_class=Parser)
+    for name, spec in COMMANDS.items():
+        sp = sub.add_parser(name, help='', description=f'cutaudio {name}（完整用法：cutaudio --help）')
+        for pname, nargs, h in spec['pos']:
+            sp.add_argument(pname, nargs=nargs, help=h)
+        for f in spec['flags']:
+            sp.add_argument('--' + f, **FLAGS[f])
+    return p
+
+
+def split_args(args):
+    """时间段可能以“-”开头（cut 示例书 5 -0:03），argparse 会当成开关：开关（--xxx）挑出来放前面，其余一律当普通参数。"""
+    opts, pos, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a == '--':                     # 用户自己写了 --：后面的都是普通参数
+            pos += args[i + 1:]
+            break
+        if a.startswith('--') or a in ('-h',):
+            opts.append(a)
+            if a in VALUED and i + 1 < len(args):
+                opts.append(args[i + 1])
+                i += 1
+        else:
+            pos.append(a)
+        i += 1
+    return opts, pos
+
+
+def parse(argv):
+    if not argv:
+        return None
+    cmd, rest = argv[0], argv[1:]
+    opts, pos = split_args(rest)
+    p = build_parser()
+    ns, extra = p.parse_known_args([cmd] + opts + (['--'] + pos if pos else []))
+    if extra:
+        sub = p._subparsers._group_actions[0].choices[cmd]
+        sub.error('unrecognized arguments: ' + ' '.join(extra))
+    return ns
 
 
 def main():
@@ -53,107 +156,104 @@ def main():
         if (getattr(st, 'encoding', '') or '').lower().replace('-', '') != 'utf8' and hasattr(st, 'reconfigure'):
             st.reconfigure(encoding='utf-8', errors='replace')
     args = sys.argv[1:]
-    if not args or args[0] in ('-h', '--help'):
-        print(__doc__); sys.exit(0 if args else 1)
+    if not args or args[0] in ('-h', '--help', 'help'):
+        print(__doc__)
+        sys.exit(0 if args else 1)
     if args[0] in ('--version', '-V', 'version'):
-        from importlib.metadata import PackageNotFoundError, version
-        for dist in ('cutaudiobook', 'cutaudio'):      # PyPI 上的包名是 cutaudiobook
-            try:
-                print(f"cutaudio v{version(dist)}")
-                return
-            except PackageNotFoundError:
-                continue
-        print('cutaudio（未安装版本，在代码仓库里运行）')
+        v = version()
+        print(f'cutaudio v{v}' if v != '未安装版本' else 'cutaudio（未安装版本，在代码仓库里运行）')
         return
-    parts, flags, pos = None, set(), []
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == '--parts' and i + 1 < len(args):
-            parts = parse_parts(args[i + 1]); i += 2; continue
-        if a.startswith('--parts='):
-            parts = parse_parts(a.split('=', 1)[1]); i += 1; continue
-        if a.startswith('--'):
-            flags.add(a); i += 1; continue
-        pos.append(a); i += 1
-    if pos[:1] == ['models']:
-        from faster_whisper.utils import download_model
-        for m in ('large-v3', 'large-v3-turbo'):
-            print(f'{m} -> {download_model(m)}')
+    if args[0] not in COMMANDS:
+        near = difflib.get_close_matches(args[0], list(COMMANDS), 1, 0.5)
+        print(f'没有这个命令：{args[0]}' + (f'，是不是要写 {near[0]}？' if near else '') + '\n（看用法：cutaudio --help）', file=sys.stderr)
+        sys.exit(2)
+    a = parse(args)
+    try:
+        dispatch(a)
+    except BookBusy as ex:
+        raise SystemExit(f'■ {ex}')
+
+
+def dispatch(a):
+    cmd = a.cmd
+    parts = getattr(a, 'parts', None)
+    force = getattr(a, 'force', False)
+    if cmd == 'models':
+        from .asr import download_models
+        download_models()
         return
-    if len(pos) < 2:
-        print(__doc__); sys.exit(1)
-    cmd = pos[0]
     if cmd == 'auto':
         from .auto import queue_targets, run_auto, run_queue
-        kw = dict(parts=parts, episodes='--episodes' in flags, allow_damaged='--allow-damaged' in flags, merge='--merge' in flags)
-        targets = queue_targets(pos[1:])
+        kw = dict(parts=parts, episodes=a.episodes, allow_damaged=a.allow_damaged, merge=a.merge)
+        targets = queue_targets(a.targets)
         if len(targets) > 1:
             run_queue(targets, **kw)
         else:
-            run_auto(targets[0], yes='--yes' in flags, **kw)
+            run_auto(targets[0], yes=a.yes, **kw)
         return
     if cmd == 'new':
         from .new import run_new
-        run_new(resolve_target(pos[1], 'dir'), parts=parts or 'auto', episodes='--episodes' in flags, force='--force' in flags)
+        run_new(resolve_target(a.target, 'dir'), parts=parts or 'auto', episodes=a.episodes, force=force)
         return
     if cmd == 'clean':
         import glob, os
         from .common import data_root
         from .scan import prune_windows
-        names = pos[1:]
+        names = a.targets
         if names == ['全部']:
             names = [os.path.splitext(os.path.basename(f))[0] for f in sorted(glob.glob(os.path.join(data_root(), 'configs', '*.yaml')))]
         total = 0
         for n in names:
             c = load_config(resolve_target(n, 'config'))
-            freed = prune_windows(c)
+            with book_lock(c, 'ca clean'):
+                freed = prune_windows(c)
             total += freed
             print(f"  {c['name']}：{'释放 %.1f GB' % (freed / 1e9) if freed else '没有可清理的'}")
         print(f'共释放 {total / 1e9:.1f} GB')
         return
-    cfg = load_config(resolve_target(pos[1], 'config'))
-    if '--merge' in flags:
+    cfg = load_config(resolve_target(a.target, 'config'))
+    if getattr(a, 'merge', False):
         cfg['_merge'] = True
     if cmd == 'ui':
         from .ui import serve
-        port = int(next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--port=')), 8765))
-        serve(cfg, port, open_browser='--no-browser' not in flags)
+        with book_log(cfg, 'ca ui'):
+            serve(cfg, a.port, open_browser=not a.no_browser)      # 每次剪的时候才锁这本书，网页开着不挡别的命令
         return
-    if cmd in ('cut', 'fix', 'keep'):    # fix 是旧名字，照样能用；keep 写的是要留下的段
-        from .review import keep_tokens, run_fix
+    if cmd in ('listen', 'review'):
+        from .review import run_listen, run_review
         t = time.time()
-        run_fix(cfg, keep_tokens(pos[2:]) if cmd == 'keep' else pos[2:], parts, force='--force' in flags)
-        print(f'[{cmd} 用时 {time.time() - t:.0f} 秒]')
+        (run_listen if cmd == 'listen' else run_review)(cfg, a.nums)
+        print(f'[{cmd} 用时 {time.time() - t:.0f} 秒]', flush=True)
         return
-    steps = {'run': ['scan', 'analyze', 'refine', 'export']}.get(cmd, [cmd])
-    for s in steps:
-        t = time.time()
-        print(f'\n===== {s} =====', flush=True)
-        if s == 'scan':
-            from .scan import run_scan; run_scan(cfg)
-        elif s == 'analyze':
-            from .analyze import run_analyze; run_analyze(cfg)
-        elif s == 'refine':
-            from .refine import run_refine; run_refine(cfg)
-        elif s == 'export':
-            from .export import run_output; run_output(cfg, parts, force='--force' in flags)
-        elif s == 'listen':
-            from .review import run_listen; run_listen(cfg, pos[2] if len(pos) > 2 else None)
-        elif s == 'review':
-            from .review import run_review; run_review(cfg, pos[2] if len(pos) > 2 else None)
-        elif s == 'verify':
-            from .common import merge_mode
-            if merge_mode(cfg):
-                from .verify import run_verify; run_verify(cfg)
-            else:
-                from .trim import OUT_NAME, mismatched
-                from .common import jload, wpath
-                bad = mismatched(jload(wpath(cfg, OUT_NAME)))
-                print(f'成品时长对不上的文件：{len(bad)} 个' + ''.join(f"\n  {o['file']}" for o in bad))
-        else:
-            print(__doc__); sys.exit(1)
-        print(f'[{s} 用时 {time.time() - t:.0f} 秒]', flush=True)
+    with book_lock(cfg, f'ca {cmd}'), book_log(cfg, f"ca {cmd} {' '.join(sys.argv[2:])}"):
+        if cmd in ('cut', 'fix', 'keep'):    # fix 是旧名字，照样能用；keep 写的是要留下的段
+            from .review import keep_tokens, run_fix
+            t = time.time()
+            run_fix(cfg, keep_tokens(a.tokens) if cmd == 'keep' else a.tokens, parts, force=force)
+            print(f'[{cmd} 用时 {time.time() - t:.0f} 秒]')
+            return
+        steps = {'run': ['scan', 'analyze', 'refine', 'export']}.get(cmd, [cmd])
+        for s in steps:
+            t = time.time()
+            print(f'\n===== {s} =====', flush=True)
+            if s == 'scan':
+                from .scan import run_scan; run_scan(cfg)
+            elif s == 'analyze':
+                from .analyze import run_analyze; run_analyze(cfg)
+            elif s == 'refine':
+                from .refine import run_refine; run_refine(cfg)
+            elif s == 'export':
+                from .export import run_output; run_output(cfg, parts, force=force)
+            elif s == 'verify':
+                from .common import merge_mode
+                if merge_mode(cfg):
+                    from .verify import run_verify; run_verify(cfg)
+                else:
+                    from .trim import OUT_NAME, mismatched
+                    from .common import jload, wpath
+                    bad = mismatched(jload(wpath(cfg, OUT_NAME)))
+                    print(f'成品时长对不上的文件：{len(bad)} 个' + ''.join(f"\n  {o['file']}" for o in bad))
+            print(f'[{s} 用时 {time.time() - t:.0f} 秒]', flush=True)
 
 
 if __name__ == '__main__':

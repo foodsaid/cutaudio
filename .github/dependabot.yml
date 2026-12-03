@@ -1,0 +1,18 @@
+# 依赖有新版（尤其是解析音频的 av、imageio-ffmpeg，它们带着 FFmpeg）时自动开 PR；CI 通过再合并
+version: 2
+updates:
+  - package-ecosystem: uv            # 更新 uv.lock（pyproject.toml 里只写下限，不动）
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions   # 固定到 SHA 的 Actions 也照样能升级
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

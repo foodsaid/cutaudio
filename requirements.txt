@@ -1,9 +1,0 @@
-numpy==2.5.4
-scipy==1.18.1
-av==19.0.2
-imageio-ffmpeg==0.8.1
-faster-whisper==1.2.1
-pyyaml==6.0.3
-# 显卡语音识别需要（没有 NVIDIA 显卡可不装，会自动退回 CPU）
-nvidia-cublas-cu12==12.9.3.13
-nvidia-cudnn-cu12==9.28.1.4

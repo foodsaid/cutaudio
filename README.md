@@ -133,9 +133,9 @@ ca ui 示例书                    # 在本机开核对网页：逐处试听成�
 ## 开发与测试
 
 ```bash
-uv venv && uv pip install -e ".[dev]"
+uv sync --extra dev        # 按 uv.lock 锁定的版本装（CI 和发布也一样）；依赖只以 uv.lock 为准
 uv run ruff check .        # 只查真正的错误：语法、未定义的名字、没用到的导入
-uv run pytest -q           # 全部测试约 2 分钟，不需要显卡、模型和任何真实音频
+uv run pytest -q           # 全部测试约 3 分钟，不需要显卡、模型和任何真实音频
 ```
 
 - **规则**（`tests/test_rules.py`、`test_skeleton.py`、`test_advice.py` 等）：改判断规则时先加一条“以前判错的例子”，再改代码。
@@ -145,6 +145,10 @@ uv run pytest -q           # 全部测试约 2 分钟，不需要显卡、模型
 - **全流程**（`tests/test_pipeline.py`、`test_auto.py`）：用程序生成的噪声合成一本小书，跑完扫描、找模板、定切点、导出、校验。
 - **仓库卫生**（`tests/test_repo_hygiene.py`）：音频、数据目录、本机路径、邮箱、密钥不得进仓库；
   代码、测试、文档里的书名只用占位名（示例书、某作者、某主播、某平台）。
+
+加依赖或升级：改 `pyproject.toml`（只写下限）后运行 `uv lock`，把 `uv.lock` 一起提交；Dependabot 每周会提依赖和 Actions 的升级。
+
+安全问题请不要公开提 issue，见 [SECURITY.md](SECURITY.md)。
 
 欢迎提 issue 和 PR。报告问题时请附上 `处理报告.txt` 和 `需要核对.txt` 里相关的几行，以及文件名的样子（可以把书名换成占位名），
 不要附音频文件。
