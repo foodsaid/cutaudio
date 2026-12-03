@@ -133,3 +133,28 @@ def test_naming_pattern_is_described():
     assert r['how'] == 'lead' and '{序号}.示例书-标题{标题}-某站' in r['desc'] and '集数 1~5，不缺不重' in r['desc']
     srcs = [dict(path=f'示例书 第{i:03d}集 标题{i}.m4a', key=str(i), chapters=[], tags={}) for i in (1, 2, 4)]
     assert '缺 1 个' in naming(cfg, srcs)['desc']
+
+
+def test_folder_name_cannot_inject_config(tmp_path, monkeypatch):
+    """文件夹名里带引号和换行（Linux 允许）：不能借此往配置里塞 output 之类的设置。"""
+    import sys
+    if sys.platform == 'win32':
+        pytest.skip('Windows 不允许文件夹名里有引号和换行')
+    name = 'x"\noutput: "\\x2ftmp\\x2fhijack'
+    book = tmp_path / 'books' / name
+    book.mkdir(parents=True)
+    (book / 'metadata.json').write_text(json.dumps({'title': '注入测试'}), encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    p = run_new(os.fspath(book))
+    cfg = load_config(p)
+    assert cfg['input'] == os.fspath(book)
+    assert cfg['output'] == os.fspath(tmp_path / 'output' / '注入测试')
+
+
+def test_title_with_path_chars_makes_safe_config_name(tmp_path, monkeypatch):
+    book = tmp_path / 'books' / 'abc'
+    book.mkdir(parents=True)
+    (book / 'metadata.json').write_text(json.dumps({'title': '../../evil'}), encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    p = run_new(os.fspath(book))
+    assert os.path.dirname(p) == os.fspath(tmp_path / 'configs')

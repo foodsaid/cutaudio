@@ -1,7 +1,7 @@
 """语音识别：载入模型（显卡/CPU、快模型）、人声检测、逐字/逐句转写、识别结果落盘缓存。
 各步骤共用；按线程区分的临时状态 _S 也在这里。"""
 import os, re, threading
-from .common import SR, jdump, jload, wpath
+from .common import SR, jdump, jload_cache, wpath
 
 
 _asr = None
@@ -159,7 +159,7 @@ def asr_cached(cfg, key, fn):
         key = f'{_S.tier}|{key}'
     with _lock:
         if _acache is None:
-            _acache = jload(path) if os.path.exists(path) else {}
+            _acache = jload_cache(path)
         if key in _acache:
             return _acache[key]
     v = fn()

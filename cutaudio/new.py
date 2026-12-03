@@ -68,7 +68,7 @@ def read_abs_metadata(folder):
 
 
 TEMPLATE = '''# 由 cutaudio new 生成，请核对 book 一行；其余选项按需打开（行首去掉 #）。
-input: "{input}"
+input: {input}
 book: {{title: {title}, author: {author}, narrator: {narrator}, year: {year}}}
 # 成品默认“逐个修剪”：和原始文件一一对应、文件名不变、不转码，只剪掉每个文件的开头、结尾
 # output_mode: merge            # 去掉行首 # ：改成合并成 m4b 分卷（放在 output/书名/合并/）
@@ -142,7 +142,8 @@ def locate(book_dir):
     root = os.path.dirname(parent) if os.path.basename(parent) == 'books' else os.getcwd()
     info = merge_book_info(guess_from_name(os.path.basename(book_dir)), read_abs_metadata(book_dir))
     info['title'] = info.get('title') or os.path.basename(book_dir)
-    name = re.sub(r'[\\/:*?"<>|]', '_', info['title'])
+    from .common import safe_name
+    name = safe_name(info['title']) or safe_name(os.path.basename(book_dir)) or 'book'
     return book_dir, root, os.path.join(root, 'configs', f'{name}.yaml'), info
 
 
@@ -154,12 +155,17 @@ def run_new(book_dir, parts='auto', episodes=False, force=False, hint=True):
     rel = os.path.relpath(book_dir, root).replace(os.sep, '/')     # 配置里一律写正斜杠：Windows 的反斜杠在 YAML 双引号里是转义符
     os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
     src, inherited = same_narrator_settings(os.path.dirname(cfg_path), info.get('narrator'))
-    text = TEMPLATE.format(input=rel, title=yq(title), author=yq(info.get('author')),
+    text = TEMPLATE.format(input=yq(rel), title=yq(title), author=yq(info.get('author')),
                            narrator=yq(info.get('narrator')), year=yq(info.get('year')),
                            parts=parts, episodes='true' if episodes else 'false')
     if inherited:
         import yaml
         text += f'# 以下沿用同一演播者的配置 {src}\n' + yaml.safe_dump(inherited, allow_unicode=True, default_flow_style=None, sort_keys=False)
+    import yaml
+    got = yaml.safe_load(text) or {}
+    if got.get('input') != rel or not isinstance(got.get('book'), dict) or str(got['book'].get('title')) != str(title):
+        # 文件夹名、metadata.json 都是下载来的，不可信：生成的配置必须原样读回来，多出别的设置就是被注入了
+        raise SystemExit(f'书名或文件夹名里有无法写进配置的字符，请改个简单的文件夹名再登记：{book_dir}')
     with open(cfg_path, 'w', encoding='utf-8') as f:
         f.write(text)
     print(f'已生成 {cfg_path}')

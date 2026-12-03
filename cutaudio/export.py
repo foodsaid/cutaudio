@@ -1,10 +1,10 @@
 """第 4 步：按剪切方案无损拷贝音频包，合并分卷，写入章节/标签/封面；可选导出逐集文件。"""
-import os, re, glob, math, json, hashlib
+import os, re, glob, math, json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import av
-from .common import jdump, jload, kept_len, kept_segs, load_scan, run_ff, safe_name, wpath
+from .common import jdump, jload, kept_len, kept_segs, load_scan, md5, run_ff, safe_name, wpath, jload_cache
 
 
 
@@ -108,7 +108,7 @@ def part_sig(cfg, book, cover, idxs, eps, plan, srcs, n, k):
         rows.append(row)
     key = dict(v=1, n=n, k=k, book=book, cover=fsig(cover), eps=cfg['export_episodes'],
                fmt=[cfg['chapter_title'], cfg['episode_filename']], rows=rows)
-    return hashlib.md5(json.dumps(key, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+    return md5(json.dumps(key, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def order_episodes(cfg, eps):
@@ -193,6 +193,10 @@ def run_merge(cfg, parts=None, force=False):
     """合并成 m4b：先逐个修剪（和默认成品的剪口完全一样），再把剪好的文件按顺序拼成分卷，写章节、标签、封面。"""
     from .trim import run_trim, src_path
     outs = run_trim(cfg)
+    bad = [o for o in outs if o.get('err')]
+    if bad:
+        # 合并成一个 m4b 时少了文件就是缺集：停下来，不拼一个不完整的成品
+        raise RuntimeError(f'{len(bad)} 个文件剪切失败，没法合并：' + '；'.join(f"{os.path.basename(o['file'])}（{o['err']}）" for o in bad[:3]))
     scan = load_scan(cfg)
     plan = {p['idx']: p for p in jload(wpath(cfg, 'plan.json'))}
     by_src = {}
@@ -239,6 +243,7 @@ def run_export(cfg, parts=None, force=False, scan=None, plan=None):
             '对调 ' + '、'.join(f'第 {a}/{b} 集' for a, b in cfg.get('swap') or []) if cfg.get('swap') else '') if x))
     book = scan['book']
     title = book.get('title') or cfg['name']
+    fname = safe_name(title) or safe_name(cfg['name']) or 'book'   # 书名来自配置、metadata.json 或音频标签，可能带 / 或 ..
     os.makedirs(cfg['output'], exist_ok=True)
     kept = [kept_len(plan[e['idx']]) for e in eps]
     total_h = sum(kept) / 3600
@@ -246,7 +251,7 @@ def run_export(cfg, parts=None, force=False, scan=None, plan=None):
     n = parts or cfg['parts']
     n = max(1, min(20, math.ceil(total_h / cfg['hours_per_part']))) if n == 'auto' else max(1, min(20, int(n)))
     prev_p = wpath(cfg, 'outputs.json')
-    prev = jload(prev_p) if os.path.exists(prev_p) else []
+    prev = jload_cache(prev_p, [])
     prev_idx = [o.get('idxs') for o in prev]
     if not force and prev and all(prev_idx) and len(prev) == n and \
             sorted(i for x in prev_idx for i in x) == list(range(len(eps))):
@@ -273,7 +278,7 @@ def run_export(cfg, parts=None, force=False, scan=None, plan=None):
         idxs = [i for i in range(len(eps)) if part_of[i] == k]
         if not idxs:
             continue
-        name = f'{title}.m4b' if n == 1 else f'{title}.第{k + 1:02d}卷.m4b'
+        name = f'{fname}.m4b' if n == 1 else f'{fname}.第{k + 1:02d}卷.m4b'
         dst = os.path.join(cfg['output'], name)
         sig = part_sig(cfg, book, cover, idxs, eps, plan, srcs, n, k)
         old = prev_by_file.get(dst)

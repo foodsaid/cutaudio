@@ -6,8 +6,8 @@
 中途退出或出错后，再运行同一条命令会从上次的进度继续，已完成的步骤不会重做。
 --yes：不提问，全部按默认答案走（适合挂着过夜）；遇到必须由人决定的情况就停下并说明原因。
 """
-import os, sys, time, json, shutil, traceback, urllib.request
-from .common import AUDIO_EXT, data_root, jdump, jload, kept_len, load_config, merge_mode, resolve_target, wpath
+import os, sys, time, json, shutil, traceback
+from .common import AUDIO_EXT, data_root, http_open, jdump, jload, kept_len, llm_is_local, load_config, merge_mode, resolve_target, wpath, jload_cache
 
 FLAG_OK = ('保留原样', '已人工确认')
 
@@ -54,14 +54,17 @@ def newer(a, b):
 def check_ollama(cfg):
     """返回 (是否可用, 说明)。"""
     url = cfg['llm']['url'].rstrip('/') + '/api/tags'
+    where = '本机' if llm_is_local(cfg['llm']['url']) else '远程'
     try:
-        tags = json.loads(urllib.request.urlopen(url, timeout=5).read())
+        tags = json.loads(http_open(url, timeout=5).read())
     except Exception:
-        return False, f"连不上本机 Ollama（{cfg['llm']['url']}）"
+        return False, f"连不上{where} Ollama（{cfg['llm']['url']}）"
     names = {m.get('name') for m in tags.get('models', [])}
     want = cfg['llm']['model']
     if want not in names and f'{want}:latest' not in names:
         return False, f"Ollama 里没有模型 {want}（已有：{'、'.join(sorted(n for n in names if n)) or '无'}）"
+    if where == '远程':
+        return True, f"Ollama 就绪，模型 {want}；注意：地址 {cfg['llm']['url']} 不是本机，转写文字会发到那台机器上，不再是全程离线"
     return True, f'本机 Ollama 就绪，模型 {want}'
 
 
@@ -168,7 +171,9 @@ def scan_is_current(cfg):
         return False
     # 文件名和大小/修改时间都对得上才算没变（同名文件重新下载过也要重扫）
     from .scan import file_sig
-    have = {os.path.basename(s.get('orig', s['path'])): s.get('sig') for s in jload(p)['sources']}
+    sc = jload(p)
+    have = {os.path.basename(s.get('orig', s['path'])): s.get('sig') for s in sc['sources']}
+    have.update({u['file']: u.get('sig') for u in sc.get('unreadable') or []})      # 读不了、跳过的文件没变也算没变
     now = {f: file_sig(os.path.join(cfg['input'], f)) for f in os.listdir(cfg['input']) if f.lower().endswith(AUDIO_EXT)}
     return have == now and episodes_current(cfg, p)
 
@@ -343,7 +348,7 @@ def llm_line(cfg):
     if not cfg['llm']['enabled']:
         return '大模型：未使用'
     p = wpath(cfg, 'llm_stats.json')
-    st = jload(p) if os.path.exists(p) else {}
+    st = jload_cache(p)
     n = sum(st.values())
     if not n:
         return f"大模型：本机 {cfg['llm']['model']} 已就绪，这本书规则都能定，没有用到"
@@ -531,7 +536,7 @@ def run_auto(target, parts=None, episodes=False, yes=False, allow_damaged=False,
                 from .trim import OUT_NAME, run_trim
                 tp = wpath(cfg, OUT_NAME)
                 if newer(tp, wpath(cfg, 'plan.json')) and newer(tp, cfg['_path']) and \
-                        all(os.path.exists(o['file']) for o in jload(tp)):
+                        all(os.path.exists(o['file']) and not o.get('err') for o in jload(tp)):
                     print('   成品已是最新，跳过')
                     return
                 run_trim(cfg)

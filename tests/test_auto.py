@@ -328,22 +328,55 @@ def test_review_page_lists_plays_and_cuts(book, tmp_path, monkeypatch):
     zero_middle(book / '0003-第002集 标题2.m4a')                   # 造一处要核对的：原始文件缺数据
     auto.run_auto(os.fspath(book), yes=True)
     cfg = load_config(os.fspath(tmp_path / 'configs' / '测试书.yaml'))
-    srv = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(cfg))
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), None)
+    port = srv.server_address[1]
+    srv.RequestHandlerClass = make_handler(cfg, 'tok', port)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f'http://127.0.0.1:{srv.server_address[1]}'
+    base = f'http://127.0.0.1:{port}'
+    get = lambda u: urllib.request.urlopen(urllib.request.Request(base + u, headers={'X-Token': 'tok'}))
     try:
-        assert '要核对的地方' in urllib.request.urlopen(base + '/').read().decode('utf-8')
-        xs = _json.loads(urllib.request.urlopen(base + '/items').read())
+        assert '要核对的地方' in urllib.request.urlopen(base + '/?t=tok').read().decode('utf-8')
+        xs = _json.loads(get('/items').read())
         it = next(x for x in xs if '0003-第002集' in x['file'])
         assert it['level'] == '要看' and it['num'] == 2 and it['playable']
-        r = urllib.request.urlopen(f"{base}/clip?num=2&w=out&part=head")
+        r = get('/clip?num=2&w=out&part=head')
         assert r.headers['Content-Type'] == 'audio/wav' and len(r.read()) > SR
         out = tmp_path / 'output' / '测试书' / '0003-第002集 标题2.m4a'
         other = tmp_path / 'output' / '测试书' / '0004-第003集 标题3.m4a'
         before, t_other = scan.probe(os.fspath(out))['dur'], other.stat().st_mtime
-        req = urllib.request.Request(base + '/cut', data=_json.dumps({'num': 2, 'tokens': ['0:20-0:30']}).encode(), method='POST')
+        req = urllib.request.Request(base + '/cut', data=_json.dumps({'num': 2, 'tokens': ['0:20-0:30']}).encode(), method='POST',
+                                     headers={'X-Token': 'tok', 'Content-Type': 'application/json'})
         urllib.request.urlopen(req).read()
         assert scan.probe(os.fspath(out))['dur'] == pytest.approx(before - 10, abs=0.5)
         assert other.stat().st_mtime == t_other                     # 别的文件不动
     finally:
         srv.shutdown()
+
+
+def test_bad_file_and_failed_cut_do_not_stop_the_book(book, tmp_path, monkeypatch, capsys):
+    """一个读不了的文件不能让整本书扫描停下；一个文件剪不了不能让整次导出停下，下次再运行会重试。"""
+    from cutaudio import auto, trim
+    monkeypatch.setattr(auto, 'check_ollama', lambda cfg: (True, 'Ollama 就绪'))
+    (book / '9999-坏文件.mp3').write_bytes(b'not audio at all' * 100)
+    real = trim.cut_file
+    bad = '0004-第003集 标题3.m4a'
+
+    def flaky(src, dst, *a, **k):
+        if os.path.basename(src) == bad:
+            raise RuntimeError('模拟剪切失败')
+        return real(src, dst, *a, **k)
+    monkeypatch.setattr(trim, 'cut_file', flaky)
+    auto.run_auto(os.fspath(book), yes=True)
+    out = tmp_path / 'output' / '测试书'
+    names = {f.name for f in out.glob('*.m4a')}
+    assert bad not in names and '0003-第002集 标题2.m4a' in names and len(names) == 6
+    notes = (out / '需要核对.txt').read_text(encoding='utf-8')
+    assert '9999-坏文件.mp3' in notes and '读不了' in notes
+    assert '剪切失败' in notes and bad in notes
+    # 修好以后再运行：只重剪失败的那个，扫描不因坏文件每次重做
+    monkeypatch.setattr(trim, 'cut_file', real)
+    capsys.readouterr()
+    auto.run_auto(os.fspath(book), yes=True)
+    log = capsys.readouterr().out
+    assert '已扫描过' in log and '新剪 1' in log
+    assert (out / bad).exists()

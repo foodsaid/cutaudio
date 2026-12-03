@@ -36,6 +36,10 @@ def build(cfg):
         fs = [e['file'] for e in eps if e['num'] == n and not e.get('num_guessed')]
         must.append(dict(file='、'.join(fs), what=f'这几个文件认成了同一集（第 {n} 集）', where='看文件名',
                          how='成品文件名不变、不影响剪切；顺序有疑问再告诉程序'))
+    # 1b. 读不了、跳过的文件
+    for u in scan.get('unreadable') or []:
+        must.append(dict(file=u['file'], what=f"读不了，没有放进成品（{u.get('err') or '格式不对或文件损坏'}）",
+                         where='整个文件', how='重新下载这个文件、同名替换后再运行同一条命令；不是这本书的就删掉'))
     # 2. 原始文件缺数据
     for e in eps:
         d = e.get('damage')
@@ -75,6 +79,10 @@ def build(cfg):
     # 6. 剪切结果时长不对
     from .trim import OUT_NAME, mismatched
     for o in mismatched(_j(cfg, OUT_NAME) or []):
+        if o.get('err'):
+            must.append(dict(file=os.path.basename(o['file']), what=f"剪切失败：{o['err']}", where='整个文件',
+                             how='再运行一次同一条命令会重试；还不行就检查原始文件能不能播放'))
+            continue
         must.append(dict(file=os.path.basename(o['file']), what=f"成品时长 {o.get('got')} 秒，应为 {o['want']} 秒",
                          where='整个文件', how='剪切出错；再运行一次，还不对请反馈'))
     # 7. 抽查成品还听得到固定的开场白、结束语

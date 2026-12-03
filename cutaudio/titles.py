@@ -3,8 +3,8 @@
 “（遇到某人）”“（突破境界）”是剧情提示，要留；“（周一也要活力满满）”“（发烧中，睡醒就发布呢）”
 是主播对听众说的话，要去掉。这类话五花八门，关键词列不全，所以让大模型逐条判断，
 结果存在 work/书名/title_notes.json，之后读标题时直接套用（改了也能手工编辑这个文件）。"""
-import os, re
-from .common import jdump, jload, unwrap, wpath
+import re
+from .common import jdump, unwrap, wpath, jload_cache
 
 NOTE_RE = re.compile(r'[（(【\[〔][^（）()【】\[\]〔〕]*[）)】\]〕]')
 # 序号、上下篇、大结局之类属于标题本身，不问大模型
@@ -35,7 +35,7 @@ def _ask(cfg, items):
 def classify_notes(cfg, titles):
     """找出标题里还没判断过的括号备注，交给大模型。返回本次判为闲聊的条数；大模型不可用时返回 None。"""
     path = notes_path(cfg)
-    notes = jload(path) if os.path.exists(path) else {}
+    notes = jload_cache(path)
     todo = sorted({m.group() for t in titles for m in NOTE_RE.finditer(t)} - set(notes))
     todo = [x for x in todo if not KEEP_RE.match(x)]
     if not todo:

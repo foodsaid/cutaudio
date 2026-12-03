@@ -1,11 +1,11 @@
 """逐个修剪（默认的成品方式）：成品和原始文件一一对应，文件名、格式、标签、封面都不变，只剪掉每个文件的
 开头、结尾（和人工指定的中间段）。直接按剪切点拷贝音频数据，不转码：音质不变，HE-AAC 还是 HE-AAC。"""
-import hashlib
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 
-from .common import jdump, jload, kept_segs, load_scan, run_ff, wpath
+from .common import inside, jdump, jload, kept_segs, load_scan, md5, run_ff, wpath, jload_cache
 
 OUT_NAME = 'trim_outputs.json'
 FMT = {'.m4a': 'ipod', '.m4b': 'ipod', '.mp4': 'ipod', '.mp3': 'mp3', '.aac': 'adts', '.flac': 'flac',
@@ -20,9 +20,12 @@ def src_path(s):
 def out_path(cfg, s):
     """成品路径：和原始文件同名，原来在子文件夹里的也放进同名子文件夹。"""
     rel = os.path.relpath(src_path(s), cfg['input'])
-    if rel.startswith('..'):
+    if rel.startswith('..') or os.path.isabs(rel):
         rel = os.path.basename(src_path(s))
-    return os.path.join(cfg['output'], rel)
+    dst = os.path.join(cfg['output'], rel)
+    if not inside(dst, cfg['output']) or inside(dst, cfg['input']):
+        raise SystemExit(f'成品路径不对：{dst}（必须在成品目录里、不能在原书目录里）')
+    return dst
 
 
 def file_segments(cfg, s, eps, plan):
@@ -38,7 +41,7 @@ def file_segments(cfg, s, eps, plan):
 
 def _sig(s, segs):
     key = dict(v=1, src=s.get('sig'), segs=[(round(a, 3), round(b, 3)) for a, b in segs])
-    return hashlib.md5(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
+    return md5(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def _duration(path):
@@ -54,6 +57,11 @@ def _duration(path):
 
 def cut_file(src, dst, segs, cover, full_dur):
     """把 src 里 segs 这几段拷贝成 dst（不转码）。返回成品时长（秒）。"""
+    if os.path.realpath(src) == os.path.realpath(dst):
+        raise RuntimeError(f'成品和原始文件是同一个文件，不剪：{src}')
+    if re.search(r'[\x00-\x1f]', src):
+        # 剪切清单是一行一条，路径里有换行等控制字符就能往清单里塞别的指令
+        raise RuntimeError(f'文件名里有换行等控制字符，不剪：{os.path.basename(src)!r}；请改个文件名')
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     ext = os.path.splitext(dst)[1].lower()
     tmp = dst + '.tmp' + ext
@@ -93,7 +101,7 @@ def run_trim(cfg, force=False):
     for e in scan['episodes']:
         by.setdefault(e['src'], []).append(e)
     pp = wpath(cfg, OUT_NAME)
-    prev = {o['file']: o for o in (jload(pp) if os.path.exists(pp) else [])}
+    prev = {o['file']: o for o in jload_cache(pp, [])}
     jobs, outs = [], []
     for s in scan['sources']:
         eps = by.get(s['key']) or []
@@ -114,21 +122,37 @@ def run_trim(cfg, force=False):
     def one(j):
         s, dst, segs, sig, want = j
         full = max(e['end'] for e in by[s['key']]) if by.get(s['key']) else s.get('dur') or 0.0
-        got = cut_file(src_path(s), dst, segs, s.get('cover'), full)
+        try:
+            got = cut_file(src_path(s), dst, segs, s.get('cover'), full)
+        except Exception as ex:          # 一个文件剪不了不能让整本书停下：记下来，写进“需要核对.txt”，下次重试
+            return dict(file=dst, src=src_path(s), want=round(want, 3), got=None, sig=None, err=f'{type(ex).__name__}: {ex}'[:300])
         return dict(file=dst, src=src_path(s), want=round(want, 3), got=None if got is None else round(got, 3), sig=sig)
-    done = 0
-    with ThreadPoolExecutor(8) as ex:
-        for o in ex.map(one, jobs):
-            outs.append(o)
-            done += 1
-            if done % 200 == 0:
-                print(f'  已剪 {done}/{len(jobs)} 个文件', flush=True)
-    # 上次导出过、这次不再要的成品（exclude 了）删掉；只删本程序写过的文件
+    done, finished = 0, False
+    try:
+        with ThreadPoolExecutor(8) as ex:
+            for o in ex.map(one, jobs):
+                outs.append(o)
+                done += 1
+                if done % 200 == 0:
+                    print(f'  已剪 {done}/{len(jobs)} 个文件', flush=True)
+        finished = True
+    finally:
+        if not finished:
+            # 中途被打断：已剪好的记下来，没剪到的沿用上次的记录（签名对不上，下次会重剪），不必全部重来
+            have = {o['file'] for o in outs}
+            outs += [o for f, o in prev.items() if f not in have]
+            jdump(outs, pp)
+    # 上次导出过、这次不再要的成品（exclude 了）删掉；只删本程序写过、在成品目录里的文件
     keep = {o['file'] for o in outs}
-    stale = [f for f in prev if f not in keep and os.path.exists(f)]
+    stale = [f for f in prev if f not in keep and os.path.exists(f) and inside(f, cfg['output']) and not inside(f, cfg['input'])]
     for f in stale:
         os.remove(f)
     jdump(outs, pp)
+    failed = [o for o in outs if o.get('err')]
+    for o in failed[:5]:
+        print(f"  ! 剪切失败：{os.path.basename(o['file'])}：{o['err']}", flush=True)
+    if failed:
+        print(f'  ! 共 {len(failed)} 个文件剪切失败，已写进“需要核对.txt”；其余照常导出，再运行一次会重试失败的', flush=True)
     kept_h = sum(o['want'] for o in outs) / 3600
     print(f"  成品 {len(outs)} 个文件（新剪 {len(jobs)}，未变跳过 {skipped}），共 {kept_h:.1f} 小时，"
           f"文件名和原来一样，输出目录：{cfg['output']}" + (f'；删除不再需要的旧成品 {len(stale)} 个' if stale else ''))

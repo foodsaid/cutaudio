@@ -184,3 +184,62 @@ def test_title_notes_llm(tmp_path, monkeypatch):
 def test_seq_repeated_number():
     assert parse_episode('0012.示例书012（遇到某人）.m4a', '示例书') == (12, '（遇到某人）')
     assert parse_episode('0007.示例书007.m4a', '示例书') == (7, '')
+
+
+# ---------- 安全：输出目录隔离、文件名、配置注入、大模型直连 ----------
+
+def test_output_inside_input_is_refused(make_cfg, tmp_path):
+    """成品目录写成原书目录（或在它里面）：成品会覆盖原始文件，必须拒绝。"""
+    import pytest
+    (tmp_path / 'books' / '测试书').mkdir(parents=True)
+    with pytest.raises(SystemExit, match='重叠'):
+        make_cfg(output='books/测试书')
+    with pytest.raises(SystemExit, match='重叠'):
+        make_cfg(output='books/测试书/out')
+    with pytest.raises(SystemExit, match='重叠'):
+        make_cfg(work='books')
+    make_cfg(output='output/别处')          # 正常的不受影响
+
+
+def test_safe_name_blocks_path_traversal():
+    from cutaudio.common import safe_name
+    assert '/' not in safe_name('../../etc/passwd') and '\\' not in safe_name('..\\x')
+    assert safe_name('..') == ''
+    assert safe_name('a\nb\x00c') == 'a_b_c'
+
+
+def test_trim_out_path_stays_in_output(make_cfg, tmp_path):
+    from cutaudio.trim import out_path
+    cfg = make_cfg()
+    s = {'path': os.path.join(cfg['input'], 'a.m4a')}
+    assert out_path(cfg, s) == os.path.join(cfg['output'], 'a.m4a')
+    s = {'path': os.path.join(tmp_path, 'elsewhere', 'b.m4a')}
+    assert out_path(cfg, s) == os.path.join(cfg['output'], 'b.m4a')
+
+
+def test_llm_local_detection_and_no_proxy(monkeypatch):
+    from cutaudio import common
+    assert common.llm_is_local('http://localhost:11434') and common.llm_is_local('http://127.0.0.1:11434')
+    assert common.llm_is_local('http://[::1]:11434')
+    assert not common.llm_is_local('http://192.168.1.5:11434') and not common.llm_is_local('https://api.example.com')
+    import urllib.request
+    seen = []
+
+    class FakeOpener:
+        def open(self, req, timeout):
+            return req
+    monkeypatch.setattr(urllib.request, 'build_opener', lambda *h: seen.append(h) or FakeOpener())
+    monkeypatch.setenv('http_proxy', 'http://proxy.example:3128')
+    common.http_open('http://localhost:11434/api/tags', 5)
+    assert len(seen[0]) == 1 and isinstance(seen[0][0], urllib.request.ProxyHandler) and seen[0][0].proxies == {}
+
+
+def test_atomic_json_and_broken_cache(tmp_path, capsys):
+    from cutaudio.common import jdump, jload, jload_cache
+    p = tmp_path / 'c.json'
+    jdump({'a': 1}, os.fspath(p))
+    assert jload(os.fspath(p)) == {'a': 1} and [f.name for f in tmp_path.iterdir()] == ['c.json']   # 没有留下临时文件
+    p.write_text('{"a": 1, "b": [1, 2', encoding='utf-8')          # 只写了一半
+    assert jload_cache(os.fspath(p)) == {}
+    assert not p.exists() and any(f.name.endswith('.broken') for f in tmp_path.iterdir())
+    assert '缓存文件损坏' in capsys.readouterr().out

@@ -3,7 +3,7 @@ import os, re, glob, binascii
 from collections import defaultdict
 import numpy as np
 import av
-from .common import clean_title, AUDIO_EXT, NUM_RE, SR, jdump, jload, parse_episode, pool, run_ff, src_key, wpath
+from .common import clean_title, AUDIO_EXT, NUM_RE, SR, jdump, jload, parse_episode, pool, run_ff, src_key, wpath, jload_cache
 
 
 SCAN_V = 3        # 集数、标题的认法改了就加 1：已扫描的书重跑时按新规则重排，结果变了才重扫
@@ -57,7 +57,17 @@ def has_zero_hole(path, run=ZERO_RUN):
 
 
 def _quick(path):
-    return path, has_zero_hole(path)
+    try:
+        return path, has_zero_hole(path)
+    except Exception:
+        return path, False        # 读不了的文件交给扫描那一步记下来，这里不管
+
+
+def damage_scan_safe(path):
+    try:
+        return damage_scan(path)
+    except Exception:
+        return path, 0.0, []
 
 
 def check_sources(cfg):
@@ -65,7 +75,7 @@ def check_sources(cfg):
     返回 [(文件名, 缺失秒数, [[起, 止], ...]), ...]（按文件名排序），结果按文件签名缓存在 damage.json。"""
     files = sorted(f for f in glob.glob(os.path.join(glob.escape(cfg['input']), '*')) if f.lower().endswith(AUDIO_EXT))
     path = wpath(cfg, 'damage.json')
-    cache = jload(path) if os.path.exists(path) else {}
+    cache = jload_cache(path)
     todo = [f for f in files if cache.get(os.path.basename(f), {}).get('sig') != file_sig(f)]
     if todo:
         with pool(min(16, len(todo))) as ex:
@@ -73,7 +83,7 @@ def check_sources(cfg):
             for f in todo:
                 if f not in hits:
                     cache[os.path.basename(f)] = dict(sig=file_sig(f), lost=0.0, spans=[])
-            for p, lost, spans in ex.map(damage_scan, hits):
+            for p, lost, spans in ex.map(damage_scan_safe, hits):
                 cache[os.path.basename(p)] = dict(sig=file_sig(p), lost=lost, spans=spans, decoded=True)
         jdump(cache, path)
     return [(os.path.basename(f), cache[os.path.basename(f)]['lost'], cache[os.path.basename(f)]['spans'])
@@ -146,12 +156,32 @@ def probe(path):
     return info
 
 
-def list_sources(cfg):
+def probe_safe(path):
+    """probe 出错（其实不是音频、文件坏了、没有音轨）时不抛出，返回 (None, 原因)：一个坏文件不能让整本书停下。"""
+    try:
+        return probe(path), None
+    except Exception as ex:
+        return None, f'{type(ex).__name__}: {ex}'[:300]
+
+
+def list_sources(cfg, unreadable=None):
+    """读每个音频文件的基本信息。读不了的文件跳过，记进 unreadable（[{file, sig, err}]），写进“需要核对.txt”。"""
     files = [f for f in glob.glob(os.path.join(glob.escape(cfg['input']), '*')) if f.lower().endswith(AUDIO_EXT)]
     if not files:
         raise SystemExit(f"输入目录没有音频文件：{cfg['input']}")
-    with pool(16) as ex:
-        return list(ex.map(probe, files))
+    with pool(min(16, len(files))) as ex:
+        got = list(ex.map(probe_safe, files))
+    out = []
+    for f, (info, err) in zip(files, got):
+        if info is None:
+            if unreadable is not None:
+                unreadable.append(dict(file=os.path.basename(f), sig=file_sig(f), err=err))
+            print(f'   ! 读不了，跳过：{os.path.basename(f)}（{err}）', flush=True)
+        else:
+            out.append(info)
+    if not out:
+        raise SystemExit(f"输入目录里的音频文件都读不了：{cfg['input']}")
+    return out
 
 
 def _transcode(a):
@@ -421,7 +451,8 @@ def _decode(a):
 
 
 def run_scan(cfg):
-    sources = list_sources(cfg)
+    unreadable = []
+    sources = list_sources(cfg, unreadable)
     if not cfg['book'].get('title'):
         albums = [s['tags'].get('album') for s in sources if s['tags'].get('album')]
         cfg['book']['title'] = max(set(albums), key=albums.count) if albums else os.path.basename(cfg['input'])
@@ -459,9 +490,11 @@ def run_scan(cfg):
     dup = sorted({n for n in nums if nums.count(n) > 1})
     for s in sources:
         s['nch'] = len(s.pop('chapters', None) or [])
-    jdump(dict(v=SCAN_V, book=cfg['book'], sources=sources, episodes=eps, note=note, missing=miss, duplicate=dup), wpath(cfg, 'scan.json'))
+    jdump(dict(v=SCAN_V, book=cfg['book'], sources=sources, episodes=eps, note=note, missing=miss, duplicate=dup,
+               unreadable=unreadable), wpath(cfg, 'scan.json'))
     tot = sum(e['end'] - e['start'] for e in eps) / 3600
-    print(f"书名：{cfg['book']['title']}  源文件 {len(sources)} 个  共 {len(eps)} 集  {tot:.1f} 小时")
+    print(f"书名：{cfg['book']['title']}  源文件 {len(sources)} 个  共 {len(eps)} 集  {tot:.1f} 小时" +
+          (f"  （另有 {len(unreadable)} 个读不了，已跳过，写进“需要核对.txt”）" if unreadable else ''))
     print(f'编码：{note}')
     print(f"集数范围 {min(nums)}~{max(nums)}  缺号 {miss[:20] or '无'}  重号 {dup[:20] or '无'}")
     dmg = [e for e in eps if e.get('damage')]
@@ -480,7 +513,7 @@ def mmss(t):
 def mark_damage(cfg, suspects, by):
     """定位疑似损坏的源文件里坏在哪，记到对应的集上（e['damage']），并写 damage.txt。结果按文件签名缓存。"""
     path = wpath(cfg, 'damage.json')
-    cache = jload(path) if os.path.exists(path) else {}
+    cache = jload_cache(path)
     todo = [s['orig'] for s in suspects
             if cache.get(os.path.basename(s['orig']), {}).get('sig') != s['sig'] or not cache[os.path.basename(s['orig'])].get('decoded')]
     if todo:
@@ -519,7 +552,7 @@ def forget_changed(cfg, sources, by):
                     ('asr_cache.json', lambda k: re.sub(r'^(h12_|h|t|r|s)', '', k).split(':')[0] in idxs)):
         p = wpath(cfg, fn)
         if os.path.exists(p):
-            c = jload(p)
+            c = jload_cache(p)
             jdump({k: v for k, v in c.items() if k.startswith('_') or not hit(k)}, p)
     print(f'有 {len(idxs)} 集的源文件换过，已清掉这些集的旧识别结果')
 

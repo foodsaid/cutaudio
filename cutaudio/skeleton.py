@@ -3,7 +3,7 @@
 import re
 from collections import Counter
 
-from .common import SR, load_scan, wpath, jdump
+from .common import SR, load_scan, wpath, jdump, jload_cache
 
 PUNC = re.compile(r'[\W_]+')
 NUM_TOKEN = re.compile(r'[0-9零〇一二两兩三四五六七八九十百千]+')
@@ -314,15 +314,13 @@ def apply(cfg, plan, eps, progress=True):
     """骨架当裁判：剪口和骨架对得上的集，那一头的“拿不准”标记全部去掉；结束语还留着、或者剪进了正文的，
     按骨架改到结束语开口前最安静处；开头没找到报幕、但句首就是“第 N 集”的，从那里开始。
     返回计数 {尾对上, 尾补剪, 尾恢复正文, 尾对不上, 头对上, 头补剪, 头恢复报幕, 头对不上}；没有骨架返回 None。"""
-    import os
-    from .common import jload
     from . import refine as R
     sk = load(cfg)
     if not sk:
         return None
     sig = f"{SV}:{len(sk['head_grams'])}:{len(sk['tail_grams'])}:{sk.get('n')}"
     cpath = wpath(cfg, 'skeleton_cache.json')
-    cache = jload(cpath) if os.path.exists(cpath) else {}
+    cache = jload_cache(cpath)
     if cache.get('sig') != sig:
         cache = dict(sig=sig)
     keep = R.ann_mode(cfg) == 'keep'

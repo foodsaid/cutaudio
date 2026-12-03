@@ -5,7 +5,7 @@
 """
 import os, re, csv, difflib, time
 import numpy as np
-from .common import SR, jdump, jload, load_scan, quiet_point, wpath
+from .common import SR, jdump, jload, load_scan, quiet_point, wpath, jload_cache
 # 语音识别和文字规则分别在 asr.py、words.py；这里照旧能用原来的名字（R.vad、R.is_chat ……）
 from .words import ANN_ANY, ANN_RE, NEAR_START, NUMBERED, OPEN_KW, PROMO_KW, PUNC, SURE_KW, WEAK_KW, _NUM, _plat, chat_score, drop_inserts, find_numbered, gap_before, greet_back, intro_before, is_chat, num_match, parse_num, sure_idx  # noqa: F401
 from .asr import ANN_PROMPT, HALLU, NEUTRAL_PROMPT, _S, _lock, _tl, asr_cached, asr_flush, asr_model, asr_segments, parroted, preload_gpu_libs, seg_words, transcribe_long, transcribe_words, vad  # noqa: F401
@@ -131,12 +131,13 @@ LLM_CALLS = {}
 
 def ask_llm(cfg, prompt, purpose='其他'):
     import json, urllib.request
+    from .common import http_open
     with _lock:
         LLM_CALLS[purpose] = LLM_CALLS.get(purpose, 0) + 1
     req = urllib.request.Request(cfg['llm']['url'].rstrip('/') + '/api/chat', data=json.dumps(dict(
         model=cfg['llm']['model'], stream=False, think=False, format='json', options=dict(temperature=0, num_ctx=16384),
         messages=[dict(role='user', content=prompt)])).encode(), headers={'Content-Type': 'application/json'})
-    return json.loads(json.loads(urllib.request.urlopen(req, timeout=300).read())['message']['content'])
+    return json.loads(json.loads(http_open(req, timeout=300).read())['message']['content'])
 
 
 def _ask_start(cfg, part):
@@ -868,7 +869,7 @@ def run_refine(cfg, extra=None):
     has_tail_tpl = sum('tail_start' in regs[str(e['idx'])] for e in eps) > 0.3 * len(eps)
     use_llm = cfg['llm']['enabled'] and not has_tail_tpl
     cpath = wpath(cfg, 'refine_cache.json')
-    cache = jload(cpath) if os.path.exists(cpath) else {}
+    cache = jload_cache(cpath)
     for e in [e for e in eps if not e['untouched']][-BOOK_END:]:
         e['book_end'] = True                  # 全书最后几集：片尾之前常有主播告别、推荐新书
     todo = [e for e in eps if not e['untouched'] and (cache.get(str(e['idx'])) or {}).get('v') != RV]
@@ -900,7 +901,7 @@ def run_refine(cfg, extra=None):
     asr_flush(cfg)
     # 记下这次实际问了大模型几次（处理报告用；只看配置会误以为“用了”）
     spath = wpath(cfg, 'llm_stats.json')
-    stats = jload(spath) if os.path.exists(spath) else {}
+    stats = jload_cache(spath)
     for k, v in LLM_CALLS.items():
         stats[k] = stats.get(k, 0) + v
     LLM_CALLS.clear()

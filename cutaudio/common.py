@@ -1,5 +1,5 @@
 """公共工具：配置、路径、集数解析、指纹与安静点。"""
-import os, re, json, hashlib
+import contextlib, io, os, re, json, hashlib, sys, threading
 import numpy as np
 import yaml
 
@@ -106,9 +106,29 @@ def load_config(path):
     cfg['name'] = name
     cfg['output'] = cfg['output'] or os.path.join(root, 'output', name)
     cfg['work'] = cfg['work'] or os.path.join(root, 'work', name)
+    check_dirs(cfg)
     os.makedirs(cfg['work'], exist_ok=True)
     relocate(cfg, root)
     return cfg
+
+
+def inside(path, root):
+    """path 是不是 root 本身或在 root 里面（按真实路径比，链接、.. 都展开）。"""
+    p, r = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
+    return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
+
+
+def check_dirs(cfg):
+    """原始文件只读：成品目录、工作目录不能和原书目录重叠（写错了，或者配置被改过），否则成品可能覆盖原始文件、
+    清理旧成品时可能删到原始文件。"""
+    src = cfg.get('input')
+    if not src:
+        return
+    for k, name in (('output', '成品目录 output'), ('work', '工作目录 work')):
+        d = cfg.get(k)
+        if d and (inside(d, src) or inside(src, d)):
+            raise SystemExit(f'配置有误：{name}（{d}）和原书目录 input（{src}）重叠了。\n'
+                             f'成品会覆盖或删掉原始文件，已停下。请把 {k} 改到原书目录以外（或删掉这一行用默认位置）。')
 
 
 def _swap_root(o, old, new):
@@ -149,8 +169,16 @@ def wpath(cfg, *p):
     return os.path.join(d, p[-1])
 
 
+def md5(b):
+    """只当缓存键、内容指纹用，不做安全用途。"""
+    try:
+        return hashlib.md5(b, usedforsecurity=False)
+    except TypeError:              # 个别 Python 构建不认这个参数
+        return hashlib.md5(b)
+
+
 def src_key(path):
-    return hashlib.md5(os.path.basename(path).encode()).hexdigest()[:10]
+    return md5(os.path.basename(path).encode()).hexdigest()[:10]
 
 
 CN = {c: i for i, c in enumerate('零一二三四五六七八九')}
@@ -244,7 +272,8 @@ def parse_episode(name, book_title=None):
 
 
 def safe_name(s):
-    return re.sub(r'[\\/:*?"<>|\r\n\t]', '_', s).strip().rstrip('.')
+    """能当文件名用：去掉路径分隔符、Windows 不允许的字符和控制字符（书名、标题都来自下载来的文件，不可信）。"""
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', '_', str(s)).strip().rstrip('.')
 
 
 # ---------- 指纹 ----------
@@ -286,6 +315,31 @@ def quiet_point(x, lo, hi, sr=SR):
     return lo + (k + .5) * w / sr, float(10 * np.log10(e[k] + 1e-10))
 
 
+# ---------- 本机大模型（Ollama） ----------
+
+def http_open(req, timeout):
+    """直连，不走系统代理：urllib 默认读 http_proxy，没设 no_proxy 时（WSL2、公司网络常见）发给 localhost 的请求
+    也会经过代理——转写文字就被发到了代理服务器上，代理不转内网地址时还会被误报成“连不上本机 Ollama”。
+    地址是本机的一律直连；明确写了远程地址的才按系统设置走（可能就需要代理才能到）。"""
+    import urllib.request
+    url = req if isinstance(req, str) else req.full_url
+    handlers = [urllib.request.ProxyHandler({})] if llm_is_local(url) else []
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
+def llm_is_local(url):
+    """大模型地址是不是本机（回环地址）。不是的话，转写文字会发到那台机器上。"""
+    import ipaddress
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or '').lower()
+    if host == 'localhost' or host.endswith('.localhost'):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def run_ff(args, **kw):
     """运行 ffmpeg。一律加 -nostdin、不接终端输入：否则 ffmpeg 会把终端切成“不回显”来监听按键，
     多个 ffmpeg 并行时互相记错原状态，退出后终端就再也看不到输入的字。"""
@@ -304,14 +358,85 @@ def pool(n):
     return ProcessPoolExecutor(max(1, int(n)), mp_context=mp.get_context(how))
 
 
+def write_atomic(path, text):
+    """先写临时文件、落盘，再整个换上去：中途断电或被杀，原文件要么是旧的完整版本，要么是新的完整版本，不会只写一半。"""
+    d = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(d, f'.{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}.tmp')
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def jdump(obj, path):
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
+    write_atomic(path, json.dumps(obj, ensure_ascii=False, indent=1))
 
 
 def jload(path):
     with open(path, encoding='utf-8') as f:
         return json.load(f)
+
+
+def jload_cache(path, default=None):
+    """读缓存类的 JSON（识别结果、精修结果……）：文件坏了（以前的版本断电时可能只写了一半）不让整本书停下，
+    把坏文件改名留底（.broken），当作没有缓存重新做。"""
+    if not os.path.exists(path):
+        return {} if default is None else default
+    try:
+        return jload(path)
+    except (ValueError, UnicodeDecodeError) as ex:
+        bad = path + time_tag() + '.broken'
+        os.replace(path, bad)
+        print(f'   ! 缓存文件损坏（{type(ex).__name__}），已改名为 {os.path.basename(bad)}，这部分重新做', flush=True)
+        return {} if default is None else default
+
+
+def time_tag():
+    import time
+    return time.strftime('.%Y%m%d-%H%M%S')
+
+
+# ---------- 只截当前线程打印的内容 ----------
+
+class _ThreadOut:
+    """sys.stdout 的代理：登记了缓冲区的线程，打印的内容进缓冲区；其他线程照常输出到原来的地方。"""
+    def __init__(self, base):
+        self.base = base
+        self.local = threading.local()
+
+    def write(self, s):
+        return (getattr(self.local, 'buf', None) or self.base).write(s)
+
+    def flush(self):
+        buf = getattr(self.local, 'buf', None)
+        (buf or self.base).flush()
+
+    def __getattr__(self, k):
+        return getattr(self.base, k)
+
+
+_out_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def capture_output():
+    """把当前线程打印的内容截下来（返回 StringIO）。和 contextlib.redirect_stdout 不同，不会把别的线程的输出也截走。"""
+    with _out_lock:
+        if not isinstance(sys.stdout, _ThreadOut):
+            sys.stdout = _ThreadOut(sys.stdout)
+        proxy = sys.stdout
+    buf = io.StringIO()
+    old = getattr(proxy.local, 'buf', None)
+    proxy.local.buf = buf
+    try:
+        yield buf
+    finally:
+        proxy.local.buf = old
 
 
 def load_scan(cfg, notes=True):
