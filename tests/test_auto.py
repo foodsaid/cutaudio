@@ -379,3 +379,21 @@ def test_bad_file_and_failed_cut_do_not_stop_the_book(book, tmp_path, monkeypatc
     log = capsys.readouterr().out
     assert '已扫描过' in log and '新剪 1' in log
     assert (out / bad).exists()
+
+
+def test_existing_config_follows_renamed_book_folder(tmp_path):
+    """书的文件夹改了名：沿用已有配置时，把配置里已经不存在的 input 改成这次的文件夹；旧文件夹还在就不动。"""
+    import yaml
+    from cutaudio.auto import follow_moved_book
+    (tmp_path / 'configs').mkdir()
+    new = tmp_path / 'books' / '示例书.某作者.演播某主播'
+    new.mkdir(parents=True)
+    p = tmp_path / 'configs' / '示例书.yaml'
+    p.write_text('input: "books/有声小说-示例书-旧名"\nbook: {title: 示例书}\n# 注释留着\n', encoding='utf-8')
+    assert follow_moved_book(os.fspath(p), os.fspath(new))
+    text = p.read_text(encoding='utf-8')
+    assert yaml.safe_load(text)['input'] == 'books/示例书.某作者.演播某主播' and '# 注释留着' in text
+    assert not follow_moved_book(os.fspath(p), os.fspath(new))          # 已经对上了
+    other = tmp_path / 'books' / '另一个'
+    other.mkdir()
+    assert not follow_moved_book(os.fspath(p), os.fspath(other))        # 原来的文件夹还在：不动

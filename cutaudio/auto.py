@@ -238,6 +238,23 @@ def flagged(cfg):
     return plan, [p for p in plan if [f for f in p['flags'] if f not in FLAG_OK]]
 
 
+def follow_moved_book(cfg_path, book_dir):
+    """配置里记的原书文件夹已经不在了（改了名、搬了家），这次给的文件夹就是这本书：把配置里的 input 改过来。
+    原来的文件夹还在、又不是同一个时不动，免得两份不同的书共用一份配置。"""
+    import yaml
+    with open(cfg_path, encoding='utf-8') as f:
+        old = (yaml.safe_load(f) or {}).get('input')
+    root = os.path.dirname(os.path.dirname(os.path.abspath(cfg_path)))
+    old_abs = os.path.normpath(old if not old or os.path.isabs(old) else os.path.join(root, old)) if old else None
+    new_abs = os.path.normpath(os.path.abspath(book_dir))
+    if old_abs == new_abs or (old_abs and os.path.isdir(old_abs)):
+        return False
+    rel = os.path.relpath(new_abs, root).replace(os.sep, '/')
+    set_config_key(cfg_path, 'input', rel if not rel.startswith('..') else new_abs.replace(os.sep, '/'))
+    print(f'   配置里的原书文件夹 {old} 已经不在了，改成这次的 {rel}')
+    return True
+
+
 def set_config_key(path, key, value):
     """在配置文件里写一项（已有就替换那一行），保留其余内容和注释。"""
     import json as _j
@@ -473,6 +490,7 @@ def run_auto(target, parts=None, episodes=False, yes=False, allow_damaged=False,
         _, _, cfg_path, _ = locate(target)
         if os.path.exists(cfg_path):
             print(f'   沿用已有配置 {cfg_path}')
+            follow_moved_book(cfg_path, target)
         else:
             run_new(target, parts=parts or 'auto', episodes=episodes, hint=False)
     else:
