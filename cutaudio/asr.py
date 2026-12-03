@@ -1,16 +1,13 @@
 """语音识别：载入模型（显卡/CPU、快模型）、人声检测、逐字/逐句转写、识别结果落盘缓存。
 各步骤共用；按线程区分的临时状态 _S 也在这里。"""
 import os, re, threading
-from .common import SR, jdump, jload_cache, wpath
+from .common import SR
 
 
 _asr = None
 
 
 _asr_by = {}                 # 粗筛用的快模型等：名字 -> 模型
-
-
-_acache = None
 
 
 _lock = threading.RLock()
@@ -48,18 +45,61 @@ def preload_gpu_libs():
     return n
 
 
+# 语音识别模型固定到 HuggingFace 上的某个版本（commit），并记下模型文件的 SHA-256：
+# 上游更新了模型也不会悄悄换掉，结果可复现；下载时校验，文件被换过就不用
+MODELS = {
+    'large-v3': dict(repo='Systran/faster-whisper-large-v3', revision='edaa852ec7e145841d8ffdb056a99866b5f0a478',
+                     sha256='69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1'),
+    'large-v3-turbo': dict(repo='mobiuslabsgmbh/faster-whisper-large-v3-turbo', revision='0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf',
+                           sha256='e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da'),
+    'small': dict(repo='Systran/faster-whisper-small', revision='536b0662742c02347bc0e980a01041f333bce120',
+                  sha256='3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671'),
+}
+
+
+def model_path(name, download=False):
+    """模型在本机的目录。先找固定的那个版本；没有的话，本机已有的别的版本也行（离线能用最要紧，
+    以前下载的可能是另一个版本）；都没有、并且允许下载时才联网下载固定的版本。找不到抛 FileNotFoundError。"""
+    from faster_whisper.utils import download_model
+    if os.path.isdir(name):
+        return name
+    rev = (MODELS.get(name) or {}).get('revision')
+    for kw in ([dict(revision=rev)] if rev else []) + [{}]:
+        try:
+            return download_model(name, local_files_only=True, **kw)
+        except Exception:
+            continue
+    if not download:
+        raise FileNotFoundError(f'本机没有语音识别模型 {name}')
+    return download_model(name, revision=rev)
+
+
+def file_sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 22), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def verify_model(name, path):
+    """模型文件和记下的 SHA-256 一样才算对。返回 (是否一致, 说明)；没有记录的模型不校验。"""
+    want = (MODELS.get(name) or {}).get('sha256')
+    f = os.path.join(path, 'model.bin')
+    if not want or not os.path.exists(f):
+        return True, '没有记录校验值，不校验'
+    got = file_sha256(f)
+    return got == want, ('校验通过' if got == want else f'校验值不对：应为 {want[:12]}…，实际 {got[:12]}…')
+
+
 def _load_model(cfg, name, workers):
     from faster_whisper import WhisperModel
     a = cfg['asr']
     if a['device'] != 'cpu':
         preload_gpu_libs()
     kw = dict(device=a['device'], compute_type=a['compute_type'], num_workers=workers)
-    try:      # 先用本机已下载的模型（离线可用、不去联网检查更新），没有才下载
-        return WhisperModel(name, local_files_only=True, **kw)
-    except Exception as ex:
-        if 'cuda' in str(ex).lower() or 'cublas' in str(ex).lower() or 'cudnn' in str(ex).lower():
-            raise
-        return WhisperModel(name, **kw)
+    return WhisperModel(model_path(name, download=True), **kw)     # 先用本机已下载的（离线可用、不联网检查更新），没有才下载
 
 
 def asr_workers(cfg):
@@ -79,7 +119,7 @@ def asr_model(cfg):
             except Exception as ex:
                 print(f'显卡语音识别不可用（{ex}），改用 CPU small 模型')
                 from faster_whisper import WhisperModel
-                _asr = WhisperModel('small', device='cpu', compute_type='int8', cpu_threads=16)
+                _asr = WhisperModel(model_path('small', download=True), device='cpu', compute_type='int8', cpu_threads=16)
         return _asr
 
 
@@ -151,30 +191,43 @@ def parroted(words):
 HALLU = re.compile('明镜|点点栏目|请不吝|字幕|第一千二百三十四集|优优独播|独播剧场|YoYo|Television')      # 语音识别在音乐/静音上的常见幻听
 
 
+_migrated = set()
+
+
+def _store(cfg):
+    """这本书的识别结果库（work/书名/state.db）。旧版的 asr_cache.json 第一次用到时搬进去。
+    按书分开：以前模块里只有一份缓存，排队处理时第二本书会用到第一本书的识别结果。"""
+    from .store import migrate_json, store
+    st = store(cfg)
+    with _lock:
+        if st.path not in _migrated:
+            migrate_json(cfg, st, 'asr', 'asr_cache.json')
+            _migrated.add(st.path)
+    return st
+
+
 def asr_cached(cfg, key, fn):
-    """语音识别结果落盘：以后只改规则时不必重新识别。粗筛模型的结果单独记（键前加模型名）。"""
-    global _acache
-    path = wpath(cfg, 'asr_cache.json')
+    """语音识别结果落盘：以后只改规则时不必重新识别。粗筛模型的结果单独记（键前加模型名）。每条识别完立刻写入。"""
     if _S.tier:
         key = f'{_S.tier}|{key}'
-    with _lock:
-        if _acache is None:
-            _acache = jload_cache(path)
-        if key in _acache:
-            return _acache[key]
+    st = _store(cfg)
+    miss = object()
+    v = st.get('asr', key, miss)
+    if v is not miss:
+        return v
     v = fn()
-    with _lock:
-        _acache[key] = v
-        _acache['_n'] = _acache.get('_n', 0) + 1
-        if _acache['_n'] % 50 == 0:
-            jdump(_acache, path)
+    st.put('asr', key, v)
     return v
 
 
+def asr_forget(cfg, hit):
+    """删掉键满足 hit(键) 的识别结果（源文件换过的集）。返回删掉的条数。"""
+    st = _store(cfg)
+    return st.delete('asr', [k for k in st.keys('asr') if hit(k.split('|', 1)[-1])])
+
+
 def asr_flush(cfg):
-    with _lock:
-        if _acache is not None:
-            jdump(_acache, wpath(cfg, 'asr_cache.json'))
+    """以前要把内存里的识别结果整份写回 JSON；现在每条识别完就写进数据库了，这里不用做什么。"""
 
 
 def _tl(cfg, x, off=0.0, vf=True, prompt=NEUTRAL_PROMPT):
@@ -211,6 +264,12 @@ def transcribe_long(cfg, x):
 
 def download_models():
     """cutaudio models：联网下载语音识别模型 large-v3 和快模型 large-v3-turbo，之后可完全离线。"""
-    from faster_whisper.utils import download_model
+    bad = []
     for m in ('large-v3', 'large-v3-turbo'):
-        print(f'{m} -> {download_model(m)}')
+        p = model_path(m, download=True)
+        ok, msg = verify_model(m, p)
+        print(f"{m} -> {p}（{msg}）", flush=True)
+        if not ok:
+            bad.append(m)
+    if bad:
+        raise SystemExit(f"模型文件和记录的不一样：{'、'.join(bad)}。删掉上面的目录后重新运行 cutaudio models")

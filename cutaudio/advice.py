@@ -228,6 +228,8 @@ def build(cfg, plan=None, progress=True):
     order = {HIGH: 0, MID: 1, LOW: 2, None: 3}
     items.sort(key=lambda x: (order[x['prio']], int(x['num']), x['part']))
     jdump(items, wpath(cfg, 'advice.json'))
+    from .refine import llm_record
+    llm_record(cfg)          # 复核时问大模型的次数也记到这本书上
     write(cfg, items, len(todo))
     return items
 

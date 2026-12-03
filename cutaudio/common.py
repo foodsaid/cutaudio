@@ -34,7 +34,9 @@ DEFAULTS = dict(
     # threads：同时精修几集（显卡识别时别的线程做解码、规则判断、等大模型）
     # batched：实验性的批量识别（约快 1.4 倍，但断句不同，“开场白说完处”常认不出来），默认关闭
     asr=dict(model='large-v3', device='cuda', compute_type='float16', screen_model='auto', threads=2, batched=False),
-    llm=dict(enabled=False, model='qwen3.5:9b', url='http://localhost:11434', max_cut=900),
+    # api：ollama（默认，/api/chat）或 openai（OpenAI 兼容接口：llama.cpp server、LM Studio、vLLM 等）；
+    # api_key_env：需要密钥时写环境变量的名字（密钥本身不写进配置）
+    llm=dict(enabled=False, api='ollama', model='qwen3.5:9b', url='http://localhost:11434', max_cut=900, api_key_env=None),
 )
 
 
@@ -171,10 +173,7 @@ def wpath(cfg, *p):
 
 def md5(b):
     """只当缓存键、内容指纹用，不做安全用途。"""
-    try:
-        return hashlib.md5(b, usedforsecurity=False)
-    except TypeError:              # 个别 Python 构建不认这个参数
-        return hashlib.md5(b)
+    return hashlib.md5(b, usedforsecurity=False)
 
 
 def src_key(path):

@@ -52,7 +52,6 @@ def test_full_pipeline_on_synthetic_book(make_cfg, tmp_path, monkeypatch, capsys
     cfg = make_cfg(book={'title': '测试书', 'author': '作者', 'narrator': '演播'}, parts=2, export_episodes=True,
                    head_window=30, tail_window=30, head_listen=40, tail_listen=40)
     monkeypatch.setattr('cutaudio.asr._asr', DeafModel())
-    monkeypatch.setattr('cutaudio.asr._acache', None)
     monkeypatch.setattr(refine, 'screen_model', lambda cfg: '')
 
     eps = scan.run_scan(cfg)

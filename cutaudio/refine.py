@@ -126,18 +126,29 @@ RV = 9       # 精修结果缓存的版本：规则改了就加 1，已做过的
 RECHECK = re.compile('建议试听|未发现片尾|疑似|未能确定|^ALT|片头剪切时长异常')
 
 
-LLM_CALLS = {}
+LLM_CALLS = {}          # 书的工作目录 -> {用途: 次数}：按书分开记，排队处理时不会记到下一本书头上
+
+
+def llm_record(cfg):
+    """把这本书这段时间问大模型的次数加进 work/书名/llm_stats.json（处理报告用；只看配置会误以为“用了”）。"""
+    with _lock:
+        calls = LLM_CALLS.pop(cfg.get('work', ''), {})
+    if not calls:
+        return
+    spath = wpath(cfg, 'llm_stats.json')
+    stats = jload_cache(spath)
+    for k, v in calls.items():
+        stats[k] = stats.get(k, 0) + v
+    jdump(stats, spath)
 
 
 def ask_llm(cfg, prompt, purpose='其他'):
-    import json, urllib.request
-    from .common import http_open
+    """问本机大模型（Ollama 或 OpenAI 兼容接口，见 llm.py），返回按用途检查过的 JSON；回答不合格会抛异常，调用处当作拿不准。"""
+    from .llm import chat_json
     with _lock:
-        LLM_CALLS[purpose] = LLM_CALLS.get(purpose, 0) + 1
-    req = urllib.request.Request(cfg['llm']['url'].rstrip('/') + '/api/chat', data=json.dumps(dict(
-        model=cfg['llm']['model'], stream=False, think=False, format='json', options=dict(temperature=0, num_ctx=16384),
-        messages=[dict(role='user', content=prompt)])).encode(), headers={'Content-Type': 'application/json'})
-    return json.loads(json.loads(http_open(req, timeout=300).read())['message']['content'])
+        d = LLM_CALLS.setdefault(cfg.get('work', ''), {})
+        d[purpose] = d.get(purpose, 0) + 1
+    return chat_json(cfg, prompt, purpose)
 
 
 def _ask_start(cfg, part):
@@ -753,8 +764,8 @@ def screen_model(cfg):
         if a['device'] == 'cpu' or a['model'] != 'large-v3':
             return ''
         try:
-            from faster_whisper.utils import download_model
-            download_model('large-v3-turbo', local_files_only=True)
+            from .asr import model_path
+            model_path('large-v3-turbo')
         except Exception:
             return ''
         return 'large-v3-turbo'
@@ -899,13 +910,7 @@ def run_refine(cfg, extra=None):
         print('  按骨架核对：' + K.summary(cnt), flush=True)
     jdump(dict(v=K.SV, cnt=cnt or {}), wpath(cfg, 'skeleton_stats.json'))
     asr_flush(cfg)
-    # 记下这次实际问了大模型几次（处理报告用；只看配置会误以为“用了”）
-    spath = wpath(cfg, 'llm_stats.json')
-    stats = jload_cache(spath)
-    for k, v in LLM_CALLS.items():
-        stats[k] = stats.get(k, 0) + v
-    LLM_CALLS.clear()
-    jdump(stats, spath)
+    llm_record(cfg)          # 记下这次实际问了大模型几次
     jdump(plan, wpath(cfg, 'plan_auto.json'))      # 自动结果单独存一份：fix 只在它上面套人工修改，不必重算
     finish_plan(cfg, plan, eps, srcs, extra=extra)
 

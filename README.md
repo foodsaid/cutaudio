@@ -54,6 +54,8 @@ pip install "cutaudiobook[gpu]"   # 或 uv tool install --python 3.13 "cutaudiob
 
 不用 uv 也行：`python -m venv .venv && .venv/bin/pip install -e ".[gpu]"`，之后用 `.venv/bin/ca`。
 
+也可以用 Docker 运行（可选：原书目录只读挂载、可以完全断网），见 [docs/Docker.md](docs/Docker.md)。
+
 ## 快速开始
 
 数据放在仓库以外的数据目录（默认 `~/cutaudio-data`，可用环境变量 `CUTAUDIO_DATA` 改）：

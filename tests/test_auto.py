@@ -27,7 +27,6 @@ def book(tmp_path, monkeypatch):
     monkeypatch.setattr(auto, 'check_gpu', lambda cfg: (True, '显卡可用'))
     monkeypatch.setattr(auto, 'check_asr', lambda cfg: (True, '模型已在本机'))
     monkeypatch.setattr('cutaudio.asr._asr', DeafModel())
-    monkeypatch.setattr('cutaudio.asr._acache', None)
     monkeypatch.setattr(refine, 'screen_model', lambda cfg: '')
     return d
 

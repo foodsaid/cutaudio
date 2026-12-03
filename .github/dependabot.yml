@@ -16,3 +16,7 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: docker           # Dockerfile 里的 Python 基础镜像
+    directory: /
+    schedule:
+      interval: monthly

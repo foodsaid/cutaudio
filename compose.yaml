@@ -1,0 +1,34 @@
+# docker compose 一起管理 cutaudio 和 Ollama。用法见 docs/Docker.md：
+#   docker compose up -d ollama                          # 启动本机大模型（第一次再 docker compose exec ollama ollama pull qwen3.5:9b）
+#   docker compose run --rm cutaudio models              # 联网下载语音识别模型（存在 models 卷里，只需一次）
+#   docker compose run --rm cutaudio auto 示例书          # 处理一本书
+# 数据目录默认 ~/cutaudio-data，别的位置：CUTAUDIO_DATA=/path/to/data docker compose run …
+services:
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+
+  cutaudio:
+    build: .
+    image: cutaudio:local
+    # 和 ollama 共用网络：配置里的 http://localhost:11434 照样是“本机”，转写文字不出这两个容器
+    network_mode: "service:ollama"
+    depends_on: [ollama]
+    volumes:
+      - ${CUTAUDIO_DATA:-${HOME}/cutaudio-data}:/data
+      # 原始文件只读挂载：程序就算出错（或配置写错）也改不了、删不了原书
+      - ${CUTAUDIO_DATA:-${HOME}/cutaudio-data}/books:/data/books:ro
+      - models:/models
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+
+volumes:
+  ollama:
+  models:

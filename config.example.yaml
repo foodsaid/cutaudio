@@ -7,6 +7,7 @@ book: {title: 书名, author: 作者, narrator: 演播, year: 2022}
 parts: auto                      # 合并时的分卷数：auto（约 35 小时一卷）或 1~20
 # export_episodes: true          # 合并时另外导出逐集文件
 # llm: {enabled: true}           # 主播的即兴插话/口播广告交给本地 Qwen 判断（需本机 Ollama）
+# llm: {enabled: true, api: openai, url: "http://localhost:8080", model: 模型名}   # 或者用 OpenAI 兼容接口（llama.cpp server、LM Studio、vLLM）
 # tail_window: 400               # 集尾口播广告很长时加大
 # platform_words: [某听书平台]     # 这本书所在平台/App 的名字，主播口播里出现即视为插话
 # chat_words: [某粉丝团名]          # 这位主播专用的口头语

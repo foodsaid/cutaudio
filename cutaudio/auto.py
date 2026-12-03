@@ -6,8 +6,8 @@
 中途退出或出错后，再运行同一条命令会从上次的进度继续，已完成的步骤不会重做。
 --yes：不提问，全部按默认答案走（适合挂着过夜）；遇到必须由人决定的情况就停下并说明原因。
 """
-import os, sys, time, json, shutil, traceback
-from .common import AUDIO_EXT, data_root, http_open, jdump, jload, kept_len, llm_is_local, load_config, merge_mode, resolve_target, wpath, jload_cache
+import os, sys, time, shutil, traceback
+from .common import AUDIO_EXT, data_root, jdump, jload, kept_len, llm_is_local, load_config, merge_mode, resolve_target, wpath, jload_cache
 
 FLAG_OK = ('保留原样', '已人工确认')
 
@@ -52,26 +52,26 @@ def newer(a, b):
 # ---------- 环境检查 ----------
 
 def check_ollama(cfg):
-    """返回 (是否可用, 说明)。"""
-    url = cfg['llm']['url'].rstrip('/') + '/api/tags'
+    """本机大模型（Ollama 或 OpenAI 兼容接口）能不能用。返回 (是否可用, 说明)。"""
+    from .llm import backend_name, list_models
+    api = backend_name(cfg)
     where = '本机' if llm_is_local(cfg['llm']['url']) else '远程'
     try:
-        tags = json.loads(http_open(url, timeout=5).read())
+        names = list_models(cfg)
     except Exception:
-        return False, f"连不上{where} Ollama（{cfg['llm']['url']}）"
-    names = {m.get('name') for m in tags.get('models', [])}
+        return False, f"连不上{where} {api}（{cfg['llm']['url']}）"
     want = cfg['llm']['model']
     if want not in names and f'{want}:latest' not in names:
-        return False, f"Ollama 里没有模型 {want}（已有：{'、'.join(sorted(n for n in names if n)) or '无'}）"
+        return False, f"{api} 里没有模型 {want}（已有：{'、'.join(sorted(n for n in names if n)) or '无'}）"
     if where == '远程':
-        return True, f"Ollama 就绪，模型 {want}；注意：地址 {cfg['llm']['url']} 不是本机，转写文字会发到那台机器上，不再是全程离线"
-    return True, f'本机 Ollama 就绪，模型 {want}'
+        return True, f"{api} 就绪，模型 {want}；注意：地址 {cfg['llm']['url']} 不是本机，转写文字会发到那台机器上，不再是全程离线"
+    return True, f'本机 {api} 就绪，模型 {want}'
 
 
 def check_asr(cfg):
     try:
-        from faster_whisper.utils import download_model
-        download_model(cfg['asr']['model'], local_files_only=True)
+        from .asr import model_path
+        model_path(cfg['asr']['model'])
         from .refine import screen_model
         fast = screen_model(cfg)
         return True, f"语音识别模型 {cfg['asr']['model']} 已在本机" + (

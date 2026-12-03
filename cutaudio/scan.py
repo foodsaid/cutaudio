@@ -548,12 +548,12 @@ def forget_changed(cfg, sources, by):
             if old.get(os.path.basename(s['orig'])) not in (None, s['sig'])}
     if not idxs:
         return
-    for fn, hit in (('refine_cache.json', lambda k: k in idxs),
-                    ('asr_cache.json', lambda k: re.sub(r'^(h12_|h|t|r|s)', '', k).split(':')[0] in idxs)):
-        p = wpath(cfg, fn)
-        if os.path.exists(p):
-            c = jload_cache(p)
-            jdump({k: v for k, v in c.items() if k.startswith('_') or not hit(k)}, p)
+    p = wpath(cfg, 'refine_cache.json')
+    if os.path.exists(p):
+        c = jload_cache(p)
+        jdump({k: v for k, v in c.items() if k.startswith('_') or k not in idxs}, p)
+    from .asr import asr_forget
+    asr_forget(cfg, lambda k: re.sub(r'^(h12_|h|t|r|s)', '', k).split(':')[0] in idxs)
     print(f'有 {len(idxs)} 集的源文件换过，已清掉这些集的旧识别结果')
 
 
