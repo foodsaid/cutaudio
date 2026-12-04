@@ -20,3 +20,7 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      # pyproject.toml 要求 Python <3.15（onnxruntime 等还没有 3.15 的安装包），镜像跟着它走；放开上限时再删掉这条
+      - dependency-name: python
+        versions: [">=3.15"]
