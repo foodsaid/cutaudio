@@ -50,7 +50,7 @@ ca models                     # 联网时运行一次，下载语音识别模型
 也可以从 PyPI 装（包名是 `cutaudiobook`，装好后的命令仍是 `cutaudio` / `ca`）：
 
 ```bash
-pip install "cutaudiobook[gpu]"   # 或 uv tool install --python 3.13 "cutaudiobook[gpu]"；没有 NVIDIA 显卡就去掉 [gpu]
+pip install "cutaudiobook[gpu]"   # 或 uv tool install --python 3.13 "cutaudiobook[gpu]"；没有 NVIDIA 显卡就去掉 [gpu]；单模型写 [gpu,qwen]
 ```
 
 不用 uv 也行：`python -m venv .venv && .venv/bin/pip install -e ".[gpu]"`，之后用 `.venv/bin/ca`。
