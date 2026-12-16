@@ -158,17 +158,25 @@ def fix_tail(listen, cuts, k, story, outro):
     return k, good[k], len(seen)
 
 
-def fix_head(listen, vs, ann, is_ann, back=0.25, reach=12.0):
+def fix_head(listen, vs, ann, is_ann, back=0.25, reach=12.0, strict=None):
     """报幕开口处 ann 准不准：从那里听几秒，第一句就得是“第几集”。不是（前面的片头歌把时间带偏了），
-    就从后面每处人声开始的地方挨个听，取最后一处以“第几集”开头的；还不行就每半秒听一次。返回开口处，找不到返回 None。"""
-    if is_ann(listen(max(0.0, ann - back))):
+    就从后面每处人声开始的地方挨个听，取最后一处以“第几集”开头的；还不行就每半秒听一次。返回开口处，找不到返回 None。
+    strict：每半秒听的时候用的更严的判断（可能正好从报幕半中间听起，要听到“第”字）。"""
+    strict = strict or is_ann
+    at = listen(max(0.0, ann - back))
+    if strict(at):
+        return ann
+    for t in (ann - 0.6, ann - 1.2, ann - 1.8, ann - 2.6):      # “第……六百集”：“第”字说得轻、后面还顿了一下，往前找
+        if t > -0.6 and strict(listen(max(0.0, t - back))):
+            return max(0.0, t)
+    if is_ann(at):
         return ann
     for s in [s for s, _ in vs if ann + 0.3 < s <= ann + reach][::-1]:
         if is_ann(listen(s - back)):
             return s
     t = ann + reach                               # 片头是歌、人声不断：每半秒听一次
     while t > ann - 3.0:
-        if is_ann(listen(max(0.0, t - back))):
+        if strict(listen(max(0.0, t - back))):
             return max(0.0, t)
         t -= 0.5
     return None

@@ -171,3 +171,12 @@ def test_read_span_stops_at_bad_data(monkeypatch):
             yield 2
             raise av.error.InvalidDataError(1, '坏数据')
     assert list(verify._frames(C(), None)) == [1, 2]
+
+
+def test_fix_head_keeps_a_soft_ordinal_mark():
+    """“第……六百集”：从“六百”听起集数也对，但“第”字在 1.2 秒前，不能切掉。"""
+    strict = lambda t: t.startswith('第')
+    loose = lambda t: t.startswith(('第', '六百集'))
+    hear = lambda t: '第六百集' if t <= 1.3 else '六百集'
+    assert relisten.fix_head(hear, [], 2.5, loose, strict=strict) <= 1.35
+    assert relisten.fix_head(lambda t: '六百集', [], 2.5, loose, strict=strict) == 2.5      # 本来就没说“第”

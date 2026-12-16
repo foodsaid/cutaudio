@@ -9,7 +9,7 @@ PUNC = re.compile(r'[\W_]+')
 NUM_TOKEN = re.compile(r'[0-9零〇一二两兩三四五六七八九十百千]+')
 G = 4                    # 用 4 个字的片段比较：容得下个别字听错
 SAMPLE = 30
-SV = 10                  # 骨架核对规则的版本：改了就加 1，已精修的书重跑时按新规则再核对一遍
+SV = 11                  # 骨架核对规则的版本：改了就加 1，已精修的书重跑时按新规则再核对一遍
 COMMON = 0.6             # 抽样里至少六成的集都有，才算骨架
 
 
@@ -305,12 +305,21 @@ def tail_by_words(cfg, e, src, y, off, th):
     return q, y, off
 
 
-def head_by_ear(cfg, x, vs, ann):
+def head_by_ear(cfg, e, x, vs, ann):
     """报幕开口处重听核对（见 relisten.fix_head）。"""
     from . import refine as R
     from .relisten import fix_head
     hear = lambda t: R.PUNC.sub('', ''.join(z[2] for z in R.transcribe_long(cfg, x[int(t * SR):int((t + 5.0) * SR)].copy())[0]))
-    return fix_head(hear, vs, ann, lambda t: t[:1] == '第' and bool(R.ANN_RE.match(t[:12])))
+    def full(t):
+        """以报幕开头：有“第”字，或者没有“第”字但集数完整、对得上（“七百零七集”）。"""
+        m = R.NUMBERED.match(t)
+        if t[:1] == '第' or not m:
+            return t[:1] == '第' and bool(R.ANN_RE.match(t[:12]))
+        try:
+            return cn2int(m.group(1)) == int(e['num'])
+        except (ValueError, KeyError, TypeError):
+            return False
+    return fix_head(hear, vs, ann, full, strict=lambda t: t[:1] == '第' and full(t))
 
 
 def ann_in_words(cfg, e, x, vs):
@@ -324,7 +333,7 @@ def ann_in_words(cfg, e, x, vs):
         except (ValueError, KeyError, TypeError):
             continue
         if s[m.start()] == '第' and R.num_match(d, int(e['num']), near=R.NEAR_START):
-            return head_by_ear(cfg, x, vs, pos[m.start()][0])
+            return head_by_ear(cfg, e, x, vs, pos[m.start()][0])
     return None
 
 
@@ -405,7 +414,7 @@ def measure(cfg, e, sk, src=None):
             # 只认句首就是“第 N 集”的：和片头介绍连成一句时，句子的起点不是报幕的开口
             if m.start() <= 1 and R.num_match(d, int(e['num']), lenient=True, near=R.NEAR_START):
                 if R.use_qwen(cfg):
-                    a = head_by_ear(cfg, x, hvs, a)
+                    a = head_by_ear(cfg, e, x, hvs, a)
                     if a is None:
                         break
                 q, _ = quiet_point(x, a - 0.8, a - 0.05)
