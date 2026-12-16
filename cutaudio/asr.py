@@ -123,6 +123,24 @@ def asr_model(cfg):
         return _asr
 
 
+def release_main():
+    """后面只用快模型时，把主模型（large-v3，约 4 GB）从显存里放掉：它一直占着，大模型就放不下，
+    两边来回倒数据，复核一处要慢好几倍。以后再用到会自动重新载入（几秒）。"""
+    global _asr
+    import gc
+    with _lock:
+        m, _asr = _asr, None
+    if m is None:
+        return
+    _batched.pop(id(m), None)
+    try:
+        m.model.unload_model()
+    except Exception:
+        pass
+    del m
+    gc.collect()
+
+
 def vad(x, min_sil=120):
     from faster_whisper.vad import get_speech_timestamps, VadOptions
     ts = get_speech_timestamps(x, VadOptions(threshold=0.5, min_silence_duration_ms=min_sil, speech_pad_ms=0,

@@ -121,9 +121,25 @@ def repeat_only(cfg, part, rows, which):
     return bool(ts) and all(t and (t in near or (len(t) >= 2 and t in title)) for t in ts)
 
 
+def book_phrases(cfg, part):
+    """这本书自己的开场白/结束语（骨架学到的片段）。没有骨架就是空集。"""
+    from . import skeleton
+    if not cfg.get('work') or cfg.get('skeleton') is False:
+        return set()
+    return set((skeleton.load(cfg) or {}).get(f'{part}_grams') or [])
+
+
 def judge(cfg, p, part, ask, rows):
     """复核一处，返回 dict(verdict=ok/over/left/unsure, why, line=句子下标或 None)。"""
     from .refine import PUNC, chat_score, is_chat
+    from .skeleton import is_skeleton
+    phrases = book_phrases(cfg, part)
+    host = lambda r: chat_score(cfg, r['text']) > 0 or is_skeleton(r['text'], phrases)
+    if part == 'tail' and phrases:
+        # 剪口前还留着这本书每集都有的结束语：不用问大模型
+        k = next((i for i, r in enumerate(rows) if r['kept'] and near_cut(p, part, r) and is_skeleton(r['text'], phrases)), None)
+        if k is not None:
+            return dict(verdict='left', why='留下的部分里有这本书每集都有的结束语', line=k)
     cut = [r for r in rows if not r['kept']]
     kept = [r for r in rows if r['kept']]
     near = [r for r in (kept[:6] if part == 'head' else kept[-6:]) if near_cut(p, part, r)]
@@ -141,17 +157,28 @@ def judge(cfg, p, part, ask, rows):
         return dict(verdict='unsure', why='大模型不可用，未复核', line=None)
     idx = lambda k: (int(ans[k]) - 1) if str(ans.get(k) or '').isdigit() and 0 < int(ans[k]) <= len(rows) else None
     why = str(ans.get('reason') or '').strip()[:60]
-    if ans.get('cut_has_story') and cut and not (rule_chat_cut and not ans.get('story_line')):
+    # 没指出是哪一句时：紧挨剪口被剪的那句是主播的话，才当它说错了
+    if ans.get('cut_has_story') and cut and not (
+            rule_chat_cut and not ans.get('story_line') and host(cut[0] if part == 'tail' else cut[-1])):
         k = idx('story_line')
-        if not (repeat_only(cfg, part, rows, [rows[k]] if k is not None else cut)):
+        edge = cut[0] if part == 'tail' else cut[-1]
+        if k is not None and rows[k]['kept']:
+            # 指的那句本来就留着：紧挨剪口被剪的那句是主播的话，就是大模型看错了标记；不是，才当真（但起点不可信）
+            wrong, k = host(edge), None
+        else:
+            wrong = False
+        if not wrong and not (repeat_only(cfg, part, rows, [rows[k]] if k is not None else cut)):
             return dict(verdict='over', why=why or '剪掉的部分里像有正文', line=k)
     k = idx('chat_line')
     if k is not None and (not rows[k]['kept'] or ANN.match(PUNC.sub('', rows[k]['text']))):
         k = None                                 # 指到的是已剪的句子或报幕本身（报幕该留着），不算
     if k is not None and not near_cut(p, part, rows[k]):
         k = None                                 # 问结尾却指到开头那句（短集里转写范围盖住了整集）：不能据此剪
-    if ans.get('kept_has_chat') and ((k is not None and chat_score(cfg, rows[k]['text']) > 0) or rule_chat_kept):
+    if ans.get('kept_has_chat') and ((k is not None and host(rows[k])) or rule_chat_kept):
         return dict(verdict='left', why=why or '留下的部分里像还有主播的话', line=k)
+    if k is not None and ans.get('kept_has_chat') and part == 'tail' and rows[k] in kept[-3:]:
+        # 紧挨剪口的一句，大模型说是主播的话、词表和骨架都不认得：不能当作没问题放过去
+        return dict(verdict='unsure', why=why or '剪口前一句像主播的话', line=k)
     if ask == 'left' and rule_chat_kept and not ans.get('kept_has_chat'):
         return dict(verdict='unsure', why='规则看到主播用语，大模型认为是正文', line=None)
     return dict(verdict='ok', why=why or '复核没发现问题', line=None)
@@ -209,6 +236,9 @@ def build(cfg, plan=None, progress=True):
     tier = R._S.tier
     R._S.tier = R.screen_model(cfg) or ''
     items = []
+    if R._S.tier:
+        from .asr import release_main
+        release_main()
     try:
         for k, (p, (part, ask, reason)) in enumerate(todo):
             e = eps[p['idx']]

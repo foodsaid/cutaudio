@@ -90,3 +90,52 @@ def test_echo_or_title_is_not_lost_story():
     assert not repeat_only(c, 'tail', rows2, rows2[2:])        # 结束语不是回声：照常判断
     rows3 = rows[:2] + [dict(text='他转身就走', kept=False)]
     assert not repeat_only(c, 'tail', rows3, rows3[2:])
+
+
+def _judge(monkeypatch, rows, ans, grams=('今天的节', '天的节目', '的节目就', '节目就播', '目就播讲', '就播讲到', '播讲到这', '讲到这里')):
+    import cutaudio.advice as M
+    monkeypatch.setattr(M, 'book_phrases', lambda cfg, part: set(grams))
+    monkeypatch.setattr('cutaudio.refine.ask_llm', lambda cfg, prompt, purpose='': dict(reason='', **ans))
+    cfg = dict(llm=dict(enabled=True), book=dict(title='示例书'), platform_words=[], chat_words=[])
+    return M.judge(cfg, plan_row(head_cut=0.0, tail_cut=580.0), 'tail', 'left', rows)
+
+
+def test_left_outro_is_reported_with_book_phrases(monkeypatch):
+    """词表里没有的结束语（“今天的节目就播讲到这里”）：骨架认得，就不能说“没问题”。"""
+    none = dict(cut_has_story=False, kept_has_chat=False)
+    r = [dict(t0=560.0, t1=566.0, text='他转身离去', kept=True), dict(t0=570.0, t1=575.0, text='今天的节目就播讲到这里', kept=True)]
+    v = _judge(monkeypatch, r, none)
+    assert (v['verdict'], v['line']) == ('left', 1)
+    # 骨架、词表都不认得，但大模型指着剪口前那句说是主播的话：拿不准，不放过去
+    v = _judge(monkeypatch, r, dict(none, kept_has_chat=True, chat_line=2), grams=())
+    assert (v['verdict'], v['line']) == ('unsure', 1)
+    assert _judge(monkeypatch, r[:1], none)['verdict'] == 'ok'
+
+
+def test_story_pointer_on_kept_line_is_not_lost_story(monkeypatch):
+    """大模型说“剪掉了正文”，指的却是本来就留着的句子、而紧挨剪口被剪的是结束语：看错标记，不算。"""
+    r = [dict(t0=560.0, t1=566.0, text='他转身离去', kept=True), dict(t0=581.0, t1=585.0, text='今天的节目就播讲到这里', kept=False)]
+    a = dict(cut_has_story=True, story_line=1, kept_has_chat=False)
+    assert _judge(monkeypatch, r, a)['verdict'] == 'ok'
+    r[1]['text'] = '屋里传来一声惊叫'
+    v = _judge(monkeypatch, r, a)
+    assert v['verdict'] == 'over' and v['line'] is None
+    # 没指出是哪一句，但紧挨剪口被剪的不是主播的话：也要当真
+    r.append(dict(t0=586.0, t1=589.0, text='感谢收听，欢迎订阅点赞', kept=False))
+    assert _judge(monkeypatch, r, dict(a, story_line=None))['verdict'] == 'over'
+
+
+def test_release_main_drops_the_big_model(monkeypatch):
+    from cutaudio import asr
+
+    class M:
+        class model:
+            done = False
+
+            @classmethod
+            def unload_model(cls):
+                cls.done = True
+    monkeypatch.setattr(asr, '_asr', M())
+    asr.release_main()
+    assert asr._asr is None and M.model.done
+    asr.release_main()                                  # 没载入过：什么也不做

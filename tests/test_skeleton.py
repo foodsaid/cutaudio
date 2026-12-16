@@ -162,3 +162,81 @@ def test_side_without_fixed_words_is_not_checked(make_cfg):
     row, cnt = _row(head_cut=21.0, head_how='片头（保留报幕）', flags=[]), Counter()
     K.judge(cfg, _e(), row, dict(ta=None, ann=21.05, aq=20.98, tv=[], hv=[(21.4, 23.0)], has_tail=False), True, cnt)
     assert '尾对不上' not in cnt and '结尾没有固定的话' in K.summary(cnt)
+
+
+def test_outro_with_misheard_middle_found_from_its_start():
+    """“好了，本集播讲完毕，感谢您的收听”：中间几个字每集听错得不一样，4 个字的片段只剩“感谢您的收听”。
+    要从“好了”算起，不能只剪后半句；正文里的“好了”不算。"""
+    mid = ['本集播讲完毕', '本期部讲明必', '本节目讲完毕', '本期不讲闭', '本集部讲完毕', '本节部讲完毕']
+    docs = [K.norm(f'他说了第{"甲乙丙丁戊己"[i]}句不同的话好了{m}感谢您的收听') for i, m in enumerate(mid)]
+    four = K.common_grams(docs, 0.9)
+    common = K.Phrases(four, K.learn_bi(docs, four))
+    s = [(70.0, 75.0, '他转身离去'), (78.0, 79.0, '好了'), (79.0, 80.5, '本期不讲明闭'), (80.5, 82.0, '感谢您的收听')]
+    assert K.tail_anchor(s, four, 90.0) == 80.5 and K.tail_anchor(s, common, 90.0) == 78.0
+    assert K.tail_anchor([(78.0, 82.0, '好了，本节目讲的比，感谢你收听')], common, 90.0) == 78.0
+    story = [(76.0, 80.0, '好了，你别再说了'), (80.0, 84.0, '他摆了摆手，转身走出了大殿')]
+    assert K.tail_anchor(story, common, 90.0) is None
+
+
+def test_outro_before_a_song_is_found_but_story_after_it_is_not_cut():
+    common = K.common_grams([K.norm(OUTRO)] * 3)
+    out = [(60.0, 62.0, '多人有声剧，示例书'), (62.0, 64.0, '感谢您的收听'), (64.0, 67.0, '更多精彩内容，请听下集')]
+    song = [(75.0, 80.0, '每一年每一天')]
+    assert K.anchor_before_song([(40.0, 50.0, '他推开门')] + out + song, common, 90.0) == 60.0
+    assert K.anchor_before_song(out + [(70.0, 88.0, '他推开门走了进去' * 5)], common, 90.0) is None
+    assert K.anchor_before_song([(62.0, 64.0, '感谢您的收听')], common, 90.0) is None          # 只有一句：人物对话也可能这么说
+
+
+def test_unmatched_uncut_tail_is_flagged():
+    row, cnt = _row(flags=[]), Counter()
+    K.judge(dict(book=dict(title='示例书')), _e(), row, dict(ta=None, ann=None, off=535.0, tv=[], hv=[], has_tail=True, has_head=False), True, cnt)
+    assert row['flags'] == ['未发现片尾'] and row['tail_cut'] == 625.0
+
+
+def test_story_cut_by_sound_template_is_restored(monkeypatch):
+    """片尾声音模板剪早了，把最后一句正文也剪掉：听写后由大模型分清正文和片尾歌词，恢复到正文说完处。"""
+    said = [[20.0, 29.0, '他推开了门'], [31.0, 34.0, '我靠，真出来了！'], [38.0, 41.0, '花开轮回虚']]
+    monkeypatch.setattr(R, 'asr_cached', lambda cfg, key, fn: said)
+    monkeypatch.setattr('cutaudio.scan.decode_range', lambda *a: np.zeros(45 * R.SR, np.float32))
+    monkeypatch.setattr(K, 'load', lambda cfg: dict(tail_grams=[]))
+    cfg = dict(book=dict(title='示例书'), llm=dict(enabled=True))
+    m = dict(ta=615.5, tq=615.0, tv=[(590.0, 599.0), (601.0, 604.0), (608.0, 611.0), (615.5, 625.0)])
+    src = dict(path='x', spp=0.02)
+
+    def run(last, **kw):
+        monkeypatch.setattr(R, 'ask_llm', lambda cfg, prompt, purpose='': dict(last=last))
+        row, cnt = _row(**dict(dict(tail_cut=600.0, tail_how='片尾', flags=[]), **kw)), Counter()
+        assert K.cut_before_outro(row, m)
+        K.restore_story(cfg, _e(), src, row, m, cnt)
+        return row, cnt
+    row, cnt = run(2)
+    assert 603.8 <= row['tail_cut'] <= 604.9 and cnt['尾恢复正文'] == 1 and row['flags'] == []
+    said[1][0] = 32.0                                                       # 停顿 3 秒以上：听大模型的
+    row, cnt = run(1)
+    assert row['tail_cut'] == 600.0 and not cnt['尾恢复正文']              # 剪口后面都是歌词：不动
+    said[1][0] = 30.5                                                       # 紧跟正文的短台词：大模型说不是也算正文
+    assert run(1)[0]['tail_cut'] > 603.8
+    row, cnt = run(99)
+    assert row['tail_cut'] == 600.0 and '切点可能偏早' in row['flags'][0]   # 回答不合理：不动，提示听
+    cfg['llm']['enabled'] = False
+    assert '切点可能偏早' in run(2)[0]['flags'][0]
+    # 插话规则定的剪口，中间本来就是主播的话：不管
+    for how in ('主播插话8s+片尾', '片尾（按全书结束语）'):
+        assert not K.cut_before_outro(_row(tail_cut=600.0, tail_how=how, flags=[]), m)
+    short = dict(m, tv=[(590.0, 599.0), (601.0, 602.0), (615.5, 625.0)])     # 一句 1 秒的短台词：大模型定的剪口也查
+    assert K.cut_before_outro(_row(tail_cut=600.0, tail_how='片尾(语音识别+大模型)口播广告', flags=[]), short)
+    assert not K.cut_before_outro(_row(tail_cut=600.0, tail_how='片尾', flags=[]), short)
+
+
+def test_outro_joined_to_story_starts_at_real_onset(monkeypatch):
+    """正文和结束语连成一句：按字时间找到“好了”，而且从停顿后真正开口处算，不能退回正文末尾。"""
+    vs = [(81.0, 84.4), (86.0, 86.3), (86.8, 88.4)]
+    words = [['灵', 12.6, 12.7], ['气。', 12.7, 13.0], ['好了，', 14.2, 14.9], ['本集', 15.3, 15.6], ['播讲', 15.6, 15.9], ['完毕，', 15.9, 16.2],
+             ['感谢', 16.2, 16.5], ['您的', 16.5, 16.7], ['收听。', 16.7, 17.0]]
+    words = [[w, a + 1.6, b + 1.6] for w, a, b in words]
+    words[2][1] = 16.0 - 0.05                            # “好了”的起点被算到上一句末尾附近
+    monkeypatch.setattr(R, 'vad', lambda y: vs)
+    monkeypatch.setattr(R, 'transcribe_words', lambda cfg, x, prompt=None: words)
+    bi = K.bigrams('好了本集播讲完毕感谢您的收听')
+    assert K.outro_by_words({}, np.zeros(90 * R.SR, np.float32), bi) == 86.0
+    assert K.onset(vs, 86.0) == 86.0 and K.onset(vs, 82.0) == 82.0 and K.onset(vs, 85.0) == 86.0

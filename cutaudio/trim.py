@@ -10,6 +10,8 @@ from .common import inside, jdump, jload, kept_segs, load_scan, md5, run_ff, wpa
 OUT_NAME = 'trim_outputs.json'
 FMT = {'.m4a': 'ipod', '.m4b': 'ipod', '.mp4': 'ipod', '.mp3': 'mp3', '.aac': 'adts', '.flac': 'flac',
        '.opus': 'ogg', '.ogg': 'ogg', '.wav': 'wav'}
+# 文件实际的封装格式（探测出来的格式名里含这些词）-> 输出用的封装
+REAL = {'mp4': 'ipod', 'mp3': 'mp3', 'aac': 'adts', 'flac': 'flac', 'ogg': 'ogg', 'wav': 'wav', 'asf': 'asf'}
 FULL = 0.05           # 保留段和整个文件相差不到这么多秒：原样复制
 
 
@@ -42,6 +44,18 @@ def file_segments(cfg, s, eps, plan):
 def _sig(s, segs):
     key = dict(v=1, src=s.get('sig'), segs=[(round(a, 3), round(b, 3)) for a, b in segs])
     return md5(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def out_format(src):
+    """剪切后用什么封装：看文件里面实际是什么格式，不看后缀——网上的书常有后缀写成 .mp3、里面却是 MP4/AAC 的，
+    按后缀封装会写不出来。成品和原文件一样：文件名（含后缀）不变，里面的格式也不变。探测不出来才按后缀。"""
+    import av
+    try:
+        with av.open(src) as c:
+            names = c.format.name.split(',')
+    except Exception:
+        names = []
+    return next((REAL[n] for n in names if n in REAL), None) or FMT.get(os.path.splitext(src)[1].lower())
 
 
 def _duration(path):
@@ -78,9 +92,10 @@ def cut_file(src, dst, segs, cover, full_dur):
         if cover:
             cmd += ['-map', '1:v:0', '-disposition:v:0', 'attached_pic']
         cmd += ['-map_metadata', '1', '-map_chapters', '-1', '-c', 'copy']
-        if FMT.get(ext):
-            cmd += ['-f', FMT[ext]]
-        if FMT.get(ext) == 'ipod':
+        fmt = out_format(src)
+        if fmt:
+            cmd += ['-f', fmt]
+        if fmt == 'ipod':
             cmd += ['-movflags', '+faststart']
         r = run_ff(cmd + [tmp], capture_output=True)
         os.remove(lst)

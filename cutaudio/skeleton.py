@@ -9,7 +9,7 @@ PUNC = re.compile(r'[\W_]+')
 NUM_TOKEN = re.compile(r'[0-9零〇一二两兩三四五六七八九十百千]+')
 G = 4                    # 用 4 个字的片段比较：容得下个别字听错
 SAMPLE = 30
-SV = 7                  # 骨架核对规则的版本：改了就加 1，已精修的书重跑时按新规则再核对一遍
+SV = 8                  # 骨架核对规则的版本：改了就加 1，已精修的书重跑时按新规则再核对一遍
 COMMON = 0.6             # 抽样里至少六成的集都有，才算骨架
 
 
@@ -107,7 +107,8 @@ def learn(cfg, progress=True):
     # 代表句：抽样里出现最多的那种写法
     hp = Counter(p for _, h, _, _ in got for p in dict.fromkeys(phrases(h, hc)))
     tp = Counter(p for _, _, tl, _ in got for p in dict.fromkeys(phrases(tl, tc)))
-    sk = dict(n=len(got), head_grams=sorted(hc), tail_grams=sorted(tc),
+    bi = learn_bi([norm(''.join(t for _, _, t in tl)) for _, _, tl, _ in got], tc)
+    sk = dict(n=len(got), head_grams=sorted(hc), tail_grams=sorted(tc), tail_bi=sorted(bi),
               head_examples=[p for p, _ in hp.most_common(5)], tail_examples=[p for p, _ in tp.most_common(5)])
     jdump(sk, wpath(cfg, 'skeleton.json'))
     return sk, got
@@ -125,6 +126,42 @@ def starts_on(t, common, n=7, need=5):
     return sum(hit[:n]) >= min(need, len(t))
 
 
+class Phrases(set):
+    """骨架片段（4 个字的），另带一份两个字的片段 bi：结束语里总有几个字每集听错得不一样
+    （“播讲完毕”听成“部讲明必”），4 个字的片段学不全，整句比不上时用 bi 宽松地比。"""
+    def __init__(self, items=(), bi=()):
+        super().__init__(items)
+        self.bi = frozenset(bi)
+
+
+def bigrams(t):
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def learn_bi(texts, common, lead=12, share=0.4):
+    """抽样各集的结尾（已规整的全文）里，从第一个骨架片段往前 lead 个字到最后，四成以上的集都有的两字片段。"""
+    c, n = Counter(), 0
+    for t in texts:
+        t = t[-80:]
+        pos = [i for i in range(len(t) - G + 1) if t[i:i + G] in common]
+        if pos:
+            n += 1
+            c.update(bigrams(t[max(0, pos[0] - lead):]))
+    return {g for g, k in c.items() if n >= 5 and k >= share * n}
+
+
+def like_outro(t, bi):
+    """t（已规整，一直到集尾）像不像整段结束语：开头两个字就是结束语的字，全文至少一半的字对得上、对上 4 处以上。"""
+    if len(t) < 6 or t[:2] not in bi:
+        return False
+    hit, k = [False] * len(t), 0
+    for i in range(len(t) - 1):
+        if t[i:i + 2] in bi:
+            hit[i:i + 2] = [True] * 2
+            k += 1
+    return k >= 4 and sum(hit) >= 0.5 * len(t)
+
+
 def is_skeleton(t, common):
     n = norm(t)
     gs = grams(n)
@@ -133,10 +170,21 @@ def is_skeleton(t, common):
 
 def tail_anchor(sents, common, W, within=40.0):
     """集尾窗口里，第一句落在骨架上（或以骨架的话开头）的句子的开头（窗口内秒数），要求在最后 within 秒内。"""
-    for a, b, t in sents:
-        if a >= W - within and is_skeleton(t, common):
+    bi = getattr(common, 'bi', ())
+    for i, (a, b, t) in enumerate(sents):
+        if a >= W - within and (is_skeleton(t, common) or like_outro(norm(''.join(z[2] for z in sents[i:])), bi)):
             return a
     return None
+
+
+def anchor_before_song(sents, common, W, within=60.0, extra=30):
+    """整段集尾的转写里找结束语开口处。至少两句对得上骨架，而且它后面不属于结束语的话不超过 extra 个字
+    （片尾歌词、花絮）；更多就可能是正文，不认。"""
+    ok = [i for i, (a, b, t) in enumerate(sents) if a >= W - within and is_skeleton(t, common)]
+    if not ok or len(norm(''.join(sents[i][2] for i in ok))) < 12:
+        return None
+    rest = ''.join(norm(sents[i][2]) for i in range(ok[0], len(sents)) if i not in ok)
+    return sents[ok[0]][0] if len(rest) <= extra else None
 
 
 # ---------- 按骨架核对、补剪 ----------
@@ -179,12 +227,35 @@ def walk_back(cfg, y, common, back=40.0, max_k=8):
                 break
         if not t:
             continue
-        if starts_on(t, common):
+        if starts_on(t, common) or like_outro(t, getattr(common, 'bi', ())):
             best = cand[-k][0]              # 这一段以结束语开头：结束语至少从这里开始
             continue
         if uncovered(t, common) > max(2, 0.1 * len(t)):
             break                           # 听到正文了（个别字听错不算）
     return best
+
+
+def onset(vs, t):
+    """字时间 t 对应的真正开口处。识别常把停顿算进后一个字：“（说完）……好了”的“好了”从上一句末尾算起。
+    t 落在人声段的末尾 0.4 秒内或停顿里时，取下一段人声的开头。"""
+    for a, b in vs:
+        if t < b - 0.4 or t <= a + 0.15:
+            return max(a, t)
+    return t
+
+
+def outro_by_words(cfg, y, bi, secs=20.0):
+    """最后 secs 秒人声带字时间地转写一遍，从哪个字起一直到最后像整段结束语；返回那个字的开口处（y 内秒数）或 None。"""
+    from . import refine as R
+    vs = R.vad(y)
+    if not vs:
+        return None
+    a, b = max(0.0, vs[-1][1] - secs), min(len(y) / SR, vs[-1][1] + 1.0)
+    words = [w for w in R.transcribe_words(cfg, y[int(a * SR):int(b * SR)], R.NEUTRAL_PROMPT) if norm(w[0])]
+    for i in range(len(words)):
+        if like_outro(norm(''.join(w[0] for w in words[i:])), bi):
+            return onset(vs, a + float(words[i][1]))
+    return None
 
 
 def credits_end(head, common, within=45.0):
@@ -209,12 +280,13 @@ def measure(cfg, e, sk, src=None):
     L = e['end'] - e['start']
     W = len(y) / SR
     off = L - (W - e['tail_post'])                       # 尾窗口秒数 + off = 本集秒数
-    tc = set(sk.get('tail_grams') or [])
     hc = set(sk.get('head_grams') or [])
-    ta = tq = None
+    tc = Phrases(sk.get('tail_grams') or [], sk.get('tail_bi') or [])
+    th = Phrases(tc | hc, tc.bi)               # 集尾也可能是整段开场白（片花、拼错的集）
+    ta = tq = r = None
     if tc:
         blk = R.asr_cached(cfg, f"sk_b{e['idx']}", lambda: [list(z) for z in final_block(cfg, y)])
-        ta = tail_anchor(blk, tc | hc, W)          # 集尾也可能是整段开场白（片花、拼错的集）
+        ta = tail_anchor(blk, th, W)
         yy, o = y, off
         if ta is None:
             # 集尾最后 30 秒没有人声（结束语后面是很长的音乐）：往前多取一段再找
@@ -222,10 +294,21 @@ def measure(cfg, e, sk, src=None):
                 from .scan import decode_range
                 t0 = max(0.0, L - 300.0)
                 yy, o = decode_range(src['path'], src['spp'], e['start'] + t0, e['start'] + L), t0
-            r = R.asr_cached(cfg, f"sk_w3_{e['idx']}:{o:.1f}", lambda: [walk_back(cfg, yy, tc | hc)])[0]
+            r = R.asr_cached(cfg, f"sk_w4_{e['idx']}:{o:.1f}", lambda: [walk_back(cfg, yy, th)])[0]
             ta = r
+        if ta is None:
+            # 结束语后面还有带人声的片尾歌、一两句花絮，往前找会被挡住：整段集尾转写一遍，直接找结束语那几句
+            zs = R.asr_cached(cfg, f"sk_f_{e['idx']}:{o:.1f}", lambda: [list(z) for z in R.transcribe_long(cfg, yy)[0]])
+            ta = anchor_before_song(zs, th, len(yy) / SR)
+        if th.bi and (ta is None or r is not None):
+            # 主播念完正文没停顿就接着说结束语，两句连成一段人声：按每个字的时间找开口处。
+            # 往前一段段找到的起点是整段人声的开头，前面可能还带着半句正文：以更晚的为准，宁可不多剪
+            w = R.asr_cached(cfg, f"sk_g3_{e['idx']}:{o:.1f}", lambda: [outro_by_words(cfg, yy, th.bi)])[0]
+            if w is not None and (ta is None or 0.4 < w - ta < 8.0):
+                ta = w
         if ta is not None:
             vs = R.vad(yy)
+            ta = onset(vs, ta)
             prev = max([b for a, b in vs if b <= ta - 0.05] or [ta - 1.2])
             q, _ = quiet_point(yy, max(prev, ta - 1.2), ta - 0.05)
             ta, tq = round(ta + o, 3), round(float(q + o), 3)
@@ -287,7 +370,8 @@ def ensure(cfg):
     import os
     if cfg.get('skeleton') is False:
         return None
-    if not os.path.exists(wpath(cfg, 'skeleton.json')):
+    p = wpath(cfg, 'skeleton.json')
+    if not os.path.exists(p) or 'tail_bi' not in jload_cache(p):      # 旧版本学的没有两字片段：重学（识别有缓存，很快）
         print('  学这本书的骨架：抽 30 集，找每集都有的开头、结尾那几句…', flush=True)
         learn(cfg, progress=False)
     sk = load(cfg)
@@ -352,6 +436,7 @@ def apply(cfg, plan, eps, progress=True):
         R._S.tier = tier
         R.asr_flush(cfg)
     jdump(cache, cpath)
+    scr2 = R.screen_model(cfg) or ''
     for row in plan:
         e = by[row['idx']]
         if e['untouched'] and '保留原样' in row['flags']:
@@ -360,6 +445,13 @@ def apply(cfg, plan, eps, progress=True):
         if any(f in KEEP_FLAG for f in row['flags']):
             continue
         judge(cfg, e, row, dict(cache[str(e['idx'])], has_head=bool(sk['head_grams']), has_tail=bool(sk['tail_grams'])), keep, cnt)
+        if cut_before_outro(row, cache[str(e['idx'])]):
+            R._S.tier = scr2
+            try:
+                restore_story(cfg, e, srcs[e['src']], row, cache[str(e['idx'])], cnt)
+            finally:
+                R._S.tier = tier
+    R.asr_flush(cfg)
     return dict(cnt)
 
 
@@ -378,6 +470,8 @@ def judge(cfg, e, row, m, keep, cnt):
         row['flags'] = [f for f in row['flags'] if not TAIL_FLAG.search(f)]
     elif m.get('has_tail', True):
         cnt['尾对不上'] += 1
+        if m.get('has_tail') and not row['tail_how'] and not any(TAIL_FLAG.search(f) for f in row['flags']):
+            row['flags'].append('未发现片尾')      # 全书都有结束语、这集没找到也没剪：要复核，不能一声不响放过去
     # 开头（保留报幕：从“第 N 集”开口处开始）。句首量到了报幕开口处就以它为准：
     # 剪口前面还留着人声（片头最后一个词、主播的话）就补剪，剪进了报幕就退回开口处
     st = row['head_cut']
@@ -407,6 +501,67 @@ def judge(cfg, e, row, m, keep, cnt):
         row['flags'] = _keep_head_flags(row['flags'])
     elif m.get('has_head', True):
         cnt['头对不上'] += 1
+
+
+def cut_before_outro(row, m):
+    """剪口比听到的结束语早、中间还有人声：可能剪掉了最后几句正文。片尾声音模板定的，中间有 1.5 秒以上人声才查；
+    大模型定的更细（常把最后一句短台词当成结束语的开头），0.6 秒以上就查。插话规则定的不算：那中间本来就是主播的话。"""
+    how = row['tail_how']
+    if m.get('ta') is None or not how.startswith('片尾') or '按全书' in how or any(f in KEEP_FLAG for f in row['flags']):
+        return False
+    return speech(m['tv'], row['tail_cut'], m['ta'] - 0.3) > (0.6 if '大模型' in how else 1.5)
+
+
+def story_end(cfg, sents, cut):
+    """sents：剪口前 30 秒到结束语之间的转写 [(起, 止, 文本)]，cut：剪口。剪口后面还有正文时返回最后一句正文的下标；
+    没有（片尾歌词、过场）返回 None；判断不了（没开大模型、回答不合格）返回 -1。"""
+    from . import refine as R
+    after = [i for i, (a, b, t) in enumerate(sents) if (a + b) / 2 > cut and norm(t)]
+    if not after:
+        return None
+    if not cfg['llm']['enabled']:
+        return -1
+    body = '\n'.join(f'{i + 1}. {t}' for i, (_, _, t) in enumerate(sents))
+    prompt = (f'下面是有声小说《{cfg["book"].get("title") or ""}》某一集最后一段的逐句语音转写（可能有错别字），'
+              '主播的结束语已经去掉。\n'
+              '前面是小说正文（叙述、人物对话、内心独白、吐槽都算），后面可能跟着片尾歌曲的歌词'
+              '（和上文情节接不上、像诗句，常听错成不通顺的话）或主播的话，也可能一直到最后都是正文。\n'
+              '请找出最后一句小说正文的序号。只输出 JSON：{"last": 序号}\n\n' + body)
+    try:
+        k = int(R.ask_llm(cfg, prompt, '片尾正文')['last']) - 1
+    except Exception:
+        return -1
+    if not 0 <= k < len(sents):
+        return -1
+    # 紧跟着正文（停顿不到 2 秒）、又没有主播用语的，也算正文：片尾歌、主播的话之前总有更长的停顿，
+    # 而听错字的短台词常被大模型当成歌词
+    while k + 1 < len(sents) and sents[k + 1][0] - sents[k][1] < 2.0 and R.chat_score(cfg, sents[k + 1][2]) == 0:
+        k += 1
+    return k if k >= after[0] else None
+
+
+def restore_story(cfg, e, src, row, m, cnt):
+    """见 cut_before_outro：听一遍剪口到结束语之间，是正文就把剪口挪到正文说完处。"""
+    from . import refine as R
+    from .common import quiet_point
+    from .scan import decode_range
+    cut, t0 = row['tail_cut'], max(0.0, row['tail_cut'] - 30.0)
+    x = decode_range(src['path'], src['spp'], e['start'] + t0, e['start'] + m['tq'])
+    sents = R.asr_cached(cfg, f"sk_g_{e['idx']}:{t0:.1f}-{m['tq']:.1f}", lambda: [list(z) for z in R.transcribe_long(cfg, x)[0]])
+    hc = set((load(cfg) or {}).get('tail_grams') or [])
+    sents = [z for z in sents if not is_skeleton(z[2], hc)]
+    k = story_end(cfg, sents, cut - t0)
+    if k is None:
+        return
+    if k < 0:
+        row['flags'].append('片尾切点可能偏早，建议试听')
+        return
+    b = sents[k][1]
+    q, _ = quiet_point(x, max(0.0, b - 0.1), min(len(x) / SR, b + 0.8))
+    if t0 + q > cut + 0.3:
+        row['tail_cut'], row['tail_how'] = round(float(t0 + q), 3), '片尾（恢复剪掉的正文）'
+        cnt['尾恢复正文'] += 1
+        cnt['尾对上'] -= 1
 
 
 def trim_untouched(row, m, cnt):

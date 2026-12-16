@@ -88,3 +88,10 @@ def test_llm_calls_counted_per_book(tmp_path, monkeypatch):
     R.llm_record(b)
     assert json.loads((tmp_path / 'a' / 'llm_stats.json').read_text()) == {'片头插话': 2}
     assert json.loads((tmp_path / 'b' / 'llm_stats.json').read_text()) == {'片尾口播': 1}
+
+
+def test_line_number_given_as_list_takes_first():
+    from cutaudio.llm import validate
+    a = dict(cut_has_story=False, kept_has_chat=True)
+    assert validate('核对复核', dict(a, chat_line=[4, 5]))['chat_line'] == 4
+    assert validate('核对复核', dict(a, chat_line=[]))['chat_line'] is None

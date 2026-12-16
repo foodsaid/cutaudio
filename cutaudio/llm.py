@@ -21,6 +21,7 @@ SCHEMAS = {
     '片尾口播': {'first': (int, True)},
     '核对复核': {'cut_has_story': (bool, True), 'story_line': ((int, None), False),
                  'kept_has_chat': (bool, True), 'chat_line': ((int, None), False), 'reason': (str, False)},
+    '片尾正文': {'last': (int, True)},
     '标题备注': {'drop': (list, True)},
 }
 MAX_INT = 100000
@@ -58,6 +59,8 @@ def validate(purpose, obj):
                 out[k] = None
             continue
         v = obj[k]
+        if typ == (int, None) and isinstance(v, list):
+            v = v[0] if v else 'null'           # 指了好几句（[4, 5]）：取第一句
         if typ == (int, None) and isinstance(v, str) and not v.strip().lstrip('-').isdigit():
             out[k] = None                       # 可以没有的序号写成了 "null"、"无"、""：当作没有
         elif typ is int or typ == (int, None):

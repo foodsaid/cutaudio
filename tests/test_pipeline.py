@@ -143,3 +143,24 @@ def test_full_pipeline_on_synthetic_book(make_cfg, tmp_path, monkeypatch, capsys
 
     # 原文件只读：流程跑完后原始分集一个不少
     assert len(list(book.glob('*.m4a'))) == N
+
+
+def test_cut_uses_real_container_not_extension(tmp_path):
+    """后缀写成 .mp3、里面其实是 MP4/AAC 的文件：按里面的格式剪，文件名不变；真正的 mp3 照旧。"""
+    from cutaudio import scan, trim
+    m4a = tmp_path / '第1集.m4a'
+    write_m4a(m4a, noise(7, 20.0))
+    fake = tmp_path / '第2集.mp3'
+    fake.write_bytes(m4a.read_bytes())
+    real = tmp_path / '第3集.mp3'
+    import imageio_ffmpeg
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-y', '-i', os.fspath(m4a), '-c:a', 'libmp3lame',
+                    os.fspath(real)], check=True)
+    assert [trim.out_format(os.fspath(f)) for f in (m4a, fake, real)] == ['ipod', 'ipod', 'mp3']
+    for f, codec in ((m4a, 'aac'), (fake, 'aac'), (real, 'mp3')):
+        dst = tmp_path / 'out' / f.name
+        got = trim.cut_file(os.fspath(f), os.fspath(dst), [(5.0, 15.0)], False, 20.0)
+        assert got == pytest.approx(10.0, abs=0.3)
+        assert scan.probe(os.fspath(dst))['codec'].startswith(codec)
+    (tmp_path / '坏的.mp3').write_bytes(b'not audio')
+    assert trim.out_format(os.fspath(tmp_path / '坏的.mp3')) == 'mp3'      # 探测不出来：按后缀
