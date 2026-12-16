@@ -42,15 +42,26 @@ def _left(sents, common, head):
     return None
 
 
+def _frames(c, st):
+    """逐帧解码；原始文件缺数据（下载不全）的地方解不出来，读到哪算哪，不让整本书的校验停下。"""
+    import av
+    try:
+        yield from c.decode(st)
+    except av.error.InvalidDataError:
+        return
+
+
 def read_span(f, a, b):
     """读 f 的 [a,b) 秒（16k 单声道）：先跳到 a 前一点再解码，几十小时的 m4b 里抽一章也很快。"""
     import av
     with av.open(f) as c:
         st = c.streams.audio[0]
+        s0 = float((st.start_time or 0) * st.time_base)          # 时间轴不从 0 开始的文件（旧版剪的 m4a）
+        a, b = a + s0, b + s0
         c.seek(int(max(0.0, a - 2.0) / st.time_base), stream=st, backward=True)
         rs = av.AudioResampler(format='flt', layout='mono', rate=SR)
         out, t0 = [], None
-        for fr in c.decode(st):
+        for fr in _frames(c, st):
             t = float(fr.pts * st.time_base) if fr.pts is not None else None
             if t is not None and t >= b:
                 break
@@ -73,6 +84,8 @@ def spot_check(cfg, trim, k=SPOT):
         return None
     hc, tc = set(sk.get('head_grams') or []), set(sk.get('tail_grams') or []) | set(sk.get('head_grams') or [])
     items = _spot_items(cfg, trim)
+    if R.use_qwen(cfg):
+        return check_all(cfg, trim, items, hc, sk)
     pick = items[::max(1, len(items) // k)][:k]
     bad = []
     R._S.tier = R.screen_model(cfg) or ''
@@ -89,14 +102,61 @@ def spot_check(cfg, trim, k=SPOT):
     return dict(checked=len(pick), bad=bad)
 
 
+def check_all(cfg, trim, items, hc, sk):
+    """单模型：每个成品文件的最后 8 秒、开头 6 秒都重听，不抽样。只剩“好了”两个字也算残留。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import refine as R
+    from . import skeleton as K
+    from .relisten import GREET, chars, clip, outro_index
+    from .trim import OUT_NAME
+    from .words import CREDIT_RE
+    th = K.Phrases(set(sk.get('tail_grams') or []) | hc, sk.get('tail_bi') or [])
+    plan = jload(wpath(cfg, 'plan.json'))
+    cp = wpath(cfg, 'skeleton_cache.json')
+    cache = jload(cp) if os.path.exists(cp) else {}
+    keep = R.ann_mode(cfg) == 'keep'
+    story = [('', False)] * len(items)
+    eps = jload(wpath(cfg, 'scan.json'))
+    paths = {x['key']: os.path.normpath(x.get('orig', x['path'])) for x in eps['sources']}
+    src = {e['idx']: paths[e['src']] for e in eps['episodes']}
+    if trim and len(set(src.values())) == len(src):      # 一集一个文件：这一集正文最后的字；开头该不该听到报幕
+        info = {src[p['idx']]: ((cache.get(str(p['idx'])) or {}).get('st') or '', keep and '报幕' in p['head_how']) for p in plan}
+        story = [info.get(os.path.normpath(o['src']), ('', False)) for o in jload(wpath(cfg, OUT_NAME))]
+
+    def one(a):
+        (name, f, t0, t1), (st, has_ann) = a
+        bad = []
+        if th:
+            y = read_span(f, max(t0, t1 - 8.0), t1)
+            s, pos = chars(R.transcribe_long(cfg, clip(y, len(y) / SR))[1])
+            i = outro_index(s, [z[2] for z in pos], th, th.bi)
+            g = GREET.search(s)
+            if i is not None:
+                bad.append((name, '结尾', s[i:]))
+            elif g and len(g.group()) >= 2 and st and not GREET.search(st) and g.group()[0] + g.group()[-1] in th.bi:
+                bad.append((name, '结尾', s[-8:]))
+        sents = R.transcribe_long(cfg, read_span(f, t0, min(t1, t0 + 6.0)))[0]
+        hit = _left(sents, hc, True) if hc else None
+        text = R.PUNC.sub('', ''.join(z[2] for z in sents))
+        m = R.NUMBERED.search(text)
+        if hit or len(set(CREDIT_RE.findall(text))) >= 2 or (has_ann and m and m.start() > 2 and R.is_chat(cfg, text[:m.start()])):
+            bad.append((name, '开头', hit or text[:24]))
+        elif has_ann and not m:
+            bad.append((name, '开头', '没听到“第几集”，可能多剪了：' + text[:12]))
+        return bad
+    with ThreadPoolExecutor(R.asr_threads(cfg)) as ex:
+        bad = [b for r in ex.map(one, zip(items, story)) for b in r]
+    return dict(checked=len(items), bad=bad, all=True)
+
+
 def run_verify(cfg, trim=False):
     sc = spot_check(cfg, trim)
     if sc is not None:
-        print(f"按全书骨架抽查 {sc['checked']} {'个文件' if trim else '章'}的开头、结尾：" +
+        print(f"{'逐个重听' if sc.get('all') else '按全书骨架抽查'} {sc['checked']} {'个文件' if trim else '章'}的开头、结尾：" +
               ('都没有残留' if not sc['bad'] else f"{len(sc['bad'])} 处还有固定的话"))
         for name, side, t in sc['bad'][:20]:
             print(f'    {name} {side}：{t[:40]}')
-        return dict(spot=True, checked=sc['checked'], bad=[[n, s, t[:40]] for n, s, t in sc['bad']])
+        return dict(spot=True, all=sc.get('all', False), checked=sc['checked'], bad=[[n, s, t[:40]] for n, s, t in sc['bad']])
     if trim:
         return dict(spot=True, checked=0, bad=None)
     outs = jload(wpath(cfg, 'outputs.json'))

@@ -3,13 +3,13 @@
 import re
 from collections import Counter
 
-from .common import SR, load_scan, wpath, jdump, jload_cache
+from .common import SR, cn2int, load_scan, wpath, jdump, jload_cache
 
 PUNC = re.compile(r'[\W_]+')
 NUM_TOKEN = re.compile(r'[0-9零〇一二两兩三四五六七八九十百千]+')
 G = 4                    # 用 4 个字的片段比较：容得下个别字听错
 SAMPLE = 30
-SV = 8                  # 骨架核对规则的版本：改了就加 1，已精修的书重跑时按新规则再核对一遍
+SV = 10                  # 骨架核对规则的版本：改了就加 1，已精修的书重跑时按新规则再核对一遍
 COMMON = 0.6             # 抽样里至少六成的集都有，才算骨架
 
 
@@ -32,6 +32,10 @@ def listen(cfg, e, head_sec=60.0):
     """一集的开头 head_sec 秒、集尾窗口，逐句转写（快模型；结果落盘，重跑不再识别）。"""
     from . import refine as R
     x, y = R.load_windows(cfg, e)
+    if R.use_qwen(cfg):
+        from .qwen import set_windows
+        set_windows(e, x, y)
+        return ([list(z) for z in R.transcribe_long(cfg, x)[0]], [list(z) for z in R.transcribe_long(cfg, y)[0]], len(y) / SR)
     x = x[:int(head_sec * SR)]
 
     def _h():
@@ -95,10 +99,17 @@ def learn(cfg, progress=True):
     R._S.tier = R.screen_model(cfg) or ''
     got = []
     try:
-        for k, e in enumerate(pick):
-            got.append((e, *listen(cfg, e)))
-            if progress and (k + 1) % 10 == 0:
-                print(f'  已听 {k + 1}/{len(pick)} 集', flush=True)
+        from concurrent.futures import ThreadPoolExecutor
+        scr = R._S.tier
+
+        def one(e):
+            R._S.tier = scr
+            return (e, *listen(cfg, e))
+        with ThreadPoolExecutor(R.asr_threads(cfg)) as ex:
+            for k, g in enumerate(ex.map(one, pick)):
+                got.append(g)
+                if progress and (k + 1) % 10 == 0:
+                    print(f'  已听 {k + 1}/{len(pick)} 集', flush=True)
     finally:
         R._S.tier = tier
         R.asr_flush(cfg)
@@ -108,7 +119,7 @@ def learn(cfg, progress=True):
     hp = Counter(p for _, h, _, _ in got for p in dict.fromkeys(phrases(h, hc)))
     tp = Counter(p for _, _, tl, _ in got for p in dict.fromkeys(phrases(tl, tc)))
     bi = learn_bi([norm(''.join(t for _, _, t in tl)) for _, _, tl, _ in got], tc)
-    sk = dict(n=len(got), head_grams=sorted(hc), tail_grams=sorted(tc), tail_bi=sorted(bi),
+    sk = dict(engine='qwen' if R.use_qwen(cfg) else 'whisper', n=len(got), head_grams=sorted(hc), tail_grams=sorted(tc), tail_bi=sorted(bi),
               head_examples=[p for p, _ in hp.most_common(5)], tail_examples=[p for p, _ in tp.most_common(5)])
     jdump(sk, wpath(cfg, 'skeleton.json'))
     return sk, got
@@ -270,6 +281,61 @@ def credits_end(head, common, within=45.0):
     return ce
 
 
+def tail_by_words(cfg, e, src, y, off, th):
+    """单模型：按字时间找结束语。返回 (定位结果或 None, 听的那段, 那段 0 秒对应本集几秒)。"""
+    from . import refine as R
+    from .relisten import locate_tail
+    L, vs = e['end'] - e['start'], R.vad(y)
+    words = R.transcribe_long(cfg, y)[1]
+    q = locate_tail(y, words, vs, th, th.bi)
+    W = len(y) / SR
+    def short(q, words, vs):
+        """没听够：集尾最后半分钟没人声（后面是很长的音乐），或者听到的范围一开头就是结束语。"""
+        return not [v for v in vs if v[0] > W - 30] if q is None else q['ta'] - (words[0][1] if words else 0) < 2.0
+    if short(q, words, vs):
+        words = R.transcribe_long(cfg, y.copy())[1]          # 整个集尾窗口（90 秒）都听
+        q = locate_tail(y, words, vs, th, th.bi)
+    if src is not None and short(q, words, vs):
+        from .scan import decode_range
+        t0 = max(0.0, L - 300.0)
+        yy = decode_range(src['path'], src['spp'], e['start'] + t0, e['start'] + L)
+        q2 = locate_tail(yy, R.transcribe_long(cfg, yy)[1], R.vad(yy), th, th.bi)
+        if q2:
+            return q2, yy, t0
+    return q, y, off
+
+
+def head_by_ear(cfg, x, vs, ann):
+    """报幕开口处重听核对（见 relisten.fix_head）。"""
+    from . import refine as R
+    from .relisten import fix_head
+    hear = lambda t: R.PUNC.sub('', ''.join(z[2] for z in R.transcribe_long(cfg, x[int(t * SR):int((t + 5.0) * SR)].copy())[0]))
+    return fix_head(hear, vs, ann, lambda t: t[:1] == '第' and bool(R.ANN_RE.match(t[:12])))
+
+
+def ann_in_words(cfg, e, x, vs):
+    """开头的字连成一串找“第 N 集”（集数要对得上），再重听定位。返回开口处或 None。"""
+    from . import refine as R
+    from .relisten import chars
+    s, pos = chars(R.transcribe_long(cfg, x[:60 * SR])[1])
+    for m in R.NUMBERED.finditer(s):
+        try:
+            d = cn2int(m.group(1))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if s[m.start()] == '第' and R.num_match(d, int(e['num']), near=R.NEAR_START):
+            return head_by_ear(cfg, x, vs, pos[m.start()][0])
+    return None
+
+
+def relisten(cfg, yy, q):
+    """把剪口前的几秒重听一遍，不对就换前后的停顿（见 relisten.py）。"""
+    from . import refine as R
+    from .relisten import clip, fix_tail
+    k, d, n = fix_tail(lambda t: ''.join(z[2] for z in R.transcribe_long(cfg, clip(yy, t))[0]), q['ps'], q['pk'], q['st'], q['ot'])
+    return dict(tq=q['ps'][k], rl=d, rn=n, rm=k - q['pk'], st=q['st'][-12:], ot=q['ot'][:12])
+
+
 def measure(cfg, e, sk, src=None):
     """一集按骨架量一遍（都是本集内秒数，没有就是 None）：
     ta 集尾结束语开口处、tq 它前面最安静处（剪口）；ann 句首“第 N 集”开口处、aq 它前面最安静处；
@@ -277,6 +343,9 @@ def measure(cfg, e, sk, src=None):
     from . import refine as R
     from .common import quiet_point
     x, y = R.load_windows(cfg, e)
+    if R.use_qwen(cfg):
+        from .qwen import set_windows
+        set_windows(e, x, y)
     L = e['end'] - e['start']
     W = len(y) / SR
     off = L - (W - e['tail_post'])                       # 尾窗口秒数 + off = 本集秒数
@@ -284,7 +353,13 @@ def measure(cfg, e, sk, src=None):
     tc = Phrases(sk.get('tail_grams') or [], sk.get('tail_bi') or [])
     th = Phrases(tc | hc, tc.bi)               # 集尾也可能是整段开场白（片花、拼错的集）
     ta = tq = r = None
-    if tc:
+    loc = None
+    if tc and R.use_qwen(cfg):
+        loc, yy, o = tail_by_words(cfg, e, src, y, off, th)
+        tv = [(round(a + o, 2), round(b + o, 2)) for a, b in R.vad(yy) if a + o > L - 360]
+        if loc:
+            ta, tq = round(loc['ta'] + o, 3), round(loc['tq'] + o, 3)
+    elif tc:
         blk = R.asr_cached(cfg, f"sk_b{e['idx']}", lambda: [list(z) for z in final_block(cfg, y)])
         ta = tail_anchor(blk, th, W)
         yy, o = y, off
@@ -324,21 +399,35 @@ def measure(cfg, e, sk, src=None):
         m = R.NUMBERED.search(R.PUNC.sub('', t))
         if m:
             try:
-                d = R.cn2int(m.group(1))
-            except Exception:
+                d = cn2int(m.group(1))
+            except (ValueError, KeyError, TypeError):
                 continue
             # 只认句首就是“第 N 集”的：和片头介绍连成一句时，句子的起点不是报幕的开口
             if m.start() <= 1 and R.num_match(d, int(e['num']), lenient=True, near=R.NEAR_START):
+                if R.use_qwen(cfg):
+                    a = head_by_ear(cfg, x, hvs, a)
+                    if a is None:
+                        break
                 q, _ = quiet_point(x, a - 0.8, a - 0.05)
                 ann, aq = round(a - e['head_pre'], 3), round(float(max(0.0, q - e['head_pre'])), 3)
             break
+    if ann is None and R.use_qwen(cfg):
+        a = ann_in_words(cfg, e, x, hvs)          # “第……十一……集”中间隔着片头歌，断成了几句：连起来找
+        if a is not None:
+            q, _ = quiet_point(x, a - 0.8, a - 0.05)
+            ann, aq = round(a - e['head_pre'], 3), round(float(max(0.0, q - e['head_pre'])), 3)
     ce = cq = None
     c = credits_end(head, hc) if hc else None
     if c is not None:
         nxt = min([a for a, b in hvs if a >= c - 0.1] or [c + 0.8])
         q, _ = quiet_point(x, c, max(c + 0.1, min(c + 0.8, nxt)))
         ce, cq = round(c - e['head_pre'], 3), round(float(q - e['head_pre']), 3)
-    return dict(ta=ta, tq=tq, ann=ann, aq=aq, ce=ce, cq=cq, off=off, tv=tv,
+    if loc and loc['pk'] is not None:
+        more = relisten(cfg, yy, loc)
+        tq = round(more.pop('tq') + o, 3)
+    else:
+        more = {}
+    return dict(more, qwen=R.use_qwen(cfg), ta=ta, tq=tq, ann=ann, aq=aq, ce=ce, cq=cq, off=off, tv=tv,
                 hv=[(round(a - e['head_pre'], 2), round(b - e['head_pre'], 2)) for a, b in hvs])
 
 
@@ -371,7 +460,10 @@ def ensure(cfg):
     if cfg.get('skeleton') is False:
         return None
     p = wpath(cfg, 'skeleton.json')
-    if not os.path.exists(p) or 'tail_bi' not in jload_cache(p):      # 旧版本学的没有两字片段：重学（识别有缓存，很快）
+    from .refine import use_qwen
+    old = jload_cache(p) if os.path.exists(p) else {}
+    # 换了识别引擎也重学：两个引擎常听错的字不一样
+    if 'tail_bi' not in old or (old.get('engine') or 'whisper') != ('qwen' if use_qwen(cfg) else 'whisper'):      # 旧版本学的没有两字片段：重学（识别有缓存，很快）
         print('  学这本书的骨架：抽 30 集，找每集都有的开头、结尾那几句…', flush=True)
         learn(cfg, progress=False)
     sk = load(cfg)
@@ -402,7 +494,7 @@ def apply(cfg, plan, eps, progress=True):
     sk = load(cfg)
     if not sk:
         return None
-    sig = f"{SV}:{len(sk['head_grams'])}:{len(sk['tail_grams'])}:{sk.get('n')}"
+    sig = f"{'q' if R.use_qwen(cfg) else ''}{SV}:{len(sk['head_grams'])}:{len(sk['tail_grams'])}:{sk.get('n')}"
     cpath = wpath(cfg, 'skeleton_cache.json')
     cache = jload_cache(cpath)
     if cache.get('sig') != sig:
@@ -425,7 +517,7 @@ def apply(cfg, plan, eps, progress=True):
             R._S.tier = scr                       # 每个线程各记各的识别模型
             return e, measure(cfg, e, sk, srcs.get(e['src']))
         # 几集同时听：显卡识别一集时，别的线程在解码、做人声检测，显卡不空等（和精修用一样的线程数）
-        with ThreadPoolExecutor(max(1, int(cfg['asr'].get('threads') or 1))) as ex:
+        with ThreadPoolExecutor(R.asr_threads(cfg)) as ex:
             for k, (e, m) in enumerate(ex.map(one, todo)):
                 cache[str(e['idx'])] = m
                 if progress and (k + 1) % 200 == 0:
@@ -457,7 +549,15 @@ def apply(cfg, plan, eps, progress=True):
 
 def judge(cfg, e, row, m, keep, cnt):
     # 结尾
-    if m['ta'] is not None:
+    if m['ta'] is not None and m.get('ot') is not None:
+        # 单模型：剪口定在最后一句正文后面，而且重听过。剪得比它晚的一律改过来；剪得早的（片尾音乐前、插话前）照旧
+        if row['tail_cut'] > m['tq'] + 0.05:
+            row['tail_cut'], row['tail_how'] = m['tq'], '片尾（按全书结束语）'
+        cnt['尾对上'] += 1
+        row['flags'] = [f for f in row['flags'] if not TAIL_FLAG.search(f)]
+        if m.get('rl') is None or m['rl'] > 0 or m['rl'] < -1:
+            row['flags'].append('片尾重听和预期对不上，建议试听')
+    elif m['ta'] is not None:
         ta, end = m['ta'], row['tail_cut']
         # 只补剪还留着的结束语。剪口比结束语早的不往回挪：中间可能是每集不同的话、主播插话，
         # 骨架分不清是不是正文；真剪多了交给复核去听
@@ -470,13 +570,16 @@ def judge(cfg, e, row, m, keep, cnt):
         row['flags'] = [f for f in row['flags'] if not TAIL_FLAG.search(f)]
     elif m.get('has_tail', True):
         cnt['尾对不上'] += 1
-        if m.get('has_tail') and not row['tail_how'] and not any(TAIL_FLAG.search(f) for f in row['flags']):
+        if m.get('has_tail') and not m.get('quiet') and not row['tail_how'] and not any(TAIL_FLAG.search(f) for f in row['flags']):
             row['flags'].append('未发现片尾')      # 全书都有结束语、这集没找到也没剪：要复核，不能一声不响放过去
     # 开头（保留报幕：从“第 N 集”开口处开始）。句首量到了报幕开口处就以它为准：
     # 剪口前面还留着人声（片头最后一个词、主播的话）就补剪，剪进了报幕就退回开口处
     st = row['head_cut']
     if keep and m['ann'] is not None:
         ann = m['ann']
+        if m.get('qwen') and abs(st - m['aq']) > 0.3 and not row.get('cuts'):
+            row['head_cut'], row['head_how'] = m['aq'], row['head_how'] if '报幕' in row['head_how'] else '片头（按全书报幕）'
+            st = m['aq']                       # 单模型重听过报幕开口处：一律从那里开始
         if st < ann - 0.2 and speech(m['hv'], st, ann - 0.2) > 0.3:
             row['head_cut'], row['head_how'] = m['aq'], '片头（按全书报幕）'
             cnt['头补剪'] += 1
@@ -509,7 +612,7 @@ def cut_before_outro(row, m):
     how = row['tail_how']
     if m.get('ta') is None or not how.startswith('片尾') or '按全书' in how or any(f in KEEP_FLAG for f in row['flags']):
         return False
-    return speech(m['tv'], row['tail_cut'], m['ta'] - 0.3) > (0.6 if '大模型' in how else 1.5)
+    return speech(m['tv'], row['tail_cut'], m['ta'] - 0.3) > (0.5 if m.get('ot') is not None else 0.6 if '大模型' in how else 1.5)
 
 
 def story_end(cfg, sents, cut):
@@ -520,7 +623,14 @@ def story_end(cfg, sents, cut):
     if not after:
         return None
     if not cfg['llm']['enabled']:
-        return -1
+        if not R.use_qwen(cfg):
+            return -1
+        k = after[0] - 1                  # 听得准：紧跟在正文后面（停顿不到 2 秒）、又没有主播用语的就是正文
+        if k < 0:
+            return -1
+        while k + 1 < len(sents) and sents[k + 1][0] - sents[k][1] < 2.0 and R.chat_score(cfg, sents[k + 1][2]) == 0:
+            k += 1
+        return k if k >= after[0] else None
     body = '\n'.join(f'{i + 1}. {t}' for i, (_, _, t) in enumerate(sents))
     prompt = (f'下面是有声小说《{cfg["book"].get("title") or ""}》某一集最后一段的逐句语音转写（可能有错别字），'
               '主播的结束语已经去掉。\n'
@@ -569,8 +679,8 @@ def trim_untouched(row, m, cnt):
     done = False
     if m['ta'] is not None and speech(m['tv'], m['ta'] + 0.3, row['tail_cut']) > 1.0:
         row['tail_cut'], row['tail_how'], done = m['tq'], '片尾（按全书结束语）', True
-    if m['ann'] is None and m.get('ce') is not None and speech(m['hv'], row['head_cut'], m['ce'] - 0.3) > 1.0:
-        row['head_cut'], row['head_how'], done = m['cq'], '片头（按全书开场白）', True
+    if m.get('ce') is not None and speech(m['hv'], row['head_cut'], m['ce'] - 0.3) > 1.0 and (m['ann'] is None or m.get('ot') is not None):
+        row['head_cut'], row['head_how'], done = m['cq'] if m['ann'] is None else m['aq'], '片头（按全书开场白）', True
     if done:
         row['flags'] = [f for f in row['flags'] if f != '保留原样']
         cnt['原样集去开场白结束语'] += 1

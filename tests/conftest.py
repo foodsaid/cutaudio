@@ -15,3 +15,13 @@ def make_cfg(tmp_path):
         from cutaudio.common import load_config
         return load_config(os.fspath(p))
     return _make
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_single_model(monkeypatch):
+    """测试默认按 Whisper 的流程走，不看这台机器装没装 Qwen3-ASR；测单模型的用例自己在配置里写 engine: qwen。"""
+    from cutaudio import qwen
+    monkeypatch.setattr(qwen, 'ready', lambda *a, **k: False)

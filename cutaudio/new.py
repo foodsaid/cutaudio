@@ -74,7 +74,7 @@ book: {{title: {title}, author: {author}, narrator: {narrator}, year: {year}}}
 # output_mode: merge            # 去掉行首 # ：改成合并成 m4b 分卷（放在 output/书名/合并/）
 parts: {parts}                  # 合并时的分卷数：1~20（1 = 整本合成一个文件），或 auto（约 35 小时一卷）
 export_episodes: {episodes}       # 合并时另外导出剪好的逐集文件到 output/书名/合并/逐集/
-llm: {{enabled: true}}           # 规则定不了的主播插话交给本机 Ollama 里的 Qwen 判断（离线）
+llm: {{enabled: true}}           # 规则定不了的主播插话交给本机 Ollama 里的 Qwen 判断（离线）；用单模型 Qwen3-ASR 时不需要
 # announcement: cut            # 去掉行首 # ：连“第N集/章/回/话/节/篇/段（+标题）”报幕也剪掉，直接从正文开始（默认保留报幕）
 # exclude: [736, 998]          # 不放进成品的集（文件编号），如混进来的别的书
 # swap: [[957, 958]]           # 顺序颠倒、要对调的两集

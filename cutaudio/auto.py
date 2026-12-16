@@ -69,6 +69,15 @@ def check_ollama(cfg):
 
 
 def check_asr(cfg):
+    from .asr import use_qwen
+    if use_qwen(cfg):
+        from . import qwen
+        m = cfg['asr']['qwen_model']
+        try:
+            qwen.model_dir(m), qwen.model_dir(qwen.ALIGNER)
+            return True, f'单模型 {m.split("/")[-1]}（已在本机），不用大模型'
+        except Exception:
+            return False, f'本机没有语音识别模型 {m}，首次运行要联网下载约 6 GB'
     try:
         from .asr import model_path
         model_path(cfg['asr']['model'])
@@ -319,7 +328,7 @@ def advice_gate(cfg, ask):
     else:
         n = sum(len(A.questions(p)) for p in plan)
         if n:
-            print(f'   复核 {n} 处拿不准的剪口（转写剪口前后，本机大模型判断剪得对不对）…', flush=True)
+            print(f'   复核 {n} 处拿不准的剪口（转写剪口前后，看剪得对不对）…', flush=True)
         items = A.build(cfg, plan)
     for x in A.summary_lines(items, cfg['name']):
         print('   ' + x)
@@ -363,7 +372,8 @@ def damage_line(cfg):
 
 def llm_line(cfg):
     if not cfg['llm']['enabled']:
-        return '大模型：未使用'
+        from .asr import use_qwen
+        return '识别：只用单模型 Qwen3-ASR，不用大模型' if use_qwen(cfg) else '大模型：未使用'
     p = wpath(cfg, 'llm_stats.json')
     st = jload_cache(p)
     n = sum(st.values())
@@ -398,7 +408,7 @@ def residue_line(v):
     if v.get('spot'):
         if v.get('bad') is None:
             return '残留检查：这本书没有固定的开场白、结束语，未抽查'
-        return f"残留检查：按全书骨架抽查 {v['checked']} 处开头、结尾，" + ('没有残留' if not v['bad'] else f"{len(v['bad'])} 处还有固定的话：" + '；'.join(f'{n} {s}“{t}”' for n, s, t in v['bad'][:5]))
+        return f"残留检查：{'逐个重听了' if v.get('all') else '按全书骨架抽查'} {v['checked']} 处开头、结尾，" + ('没有残留' if not v['bad'] else f"{len(v['bad'])} 处还有固定的话：" + '；'.join(f'{n} {s}“{t}”' for n, s, t in v['bad'][:5]))
     return '残留检查：' + ('无固定片头片尾，未检查' if v.get('bad') is None else f"{len(v['bad'])} / {v.get('chapters')} 章有残留")
 
 
@@ -573,7 +583,7 @@ def _steps(cfg, info, ask, t0, target, parts, N):
                 return
             from .refine import run_refine
             run_refine(cfg)
-        step(5, '精修切点', '精修切点（语音识别 + 本机大模型；中断后重跑会接着做）', refine)
+        step(5, '精修切点', '精修切点（语音识别；中断后重跑会接着做）', refine)
         step(6, '核对', '集数核对、复核拿不准的剪口', lambda: (integrity_gate(cfg, ask), advice_gate(cfg, ask))[1])
 
         def export():

@@ -33,7 +33,9 @@ DEFAULTS = dict(
     # screen_model：先用快模型过一遍、有疑问的集再用 model 复查（auto = 本机有 large-v3-turbo 就用；'' 关闭）
     # threads：同时精修几集（显卡识别时别的线程做解码、规则判断、等大模型）
     # batched：实验性的批量识别（约快 1.4 倍，但断句不同，“开场白说完处”常认不出来），默认关闭
-    asr=dict(model='large-v3', device='cuda', compute_type='float16', screen_model='auto', threads=2, batched=False),
+    # engine：auto = 装了 Qwen3-ASR（pip install cutaudiobook[qwen]）又有显卡就只用它一个模型，否则用 Whisper；也可写死 qwen / whisper
+    # qwen_model / batch：单模型用哪个、一批送几段（显存不够调小）
+    asr=dict(engine='auto', qwen_model='Qwen/Qwen3-ASR-1.7B', batch=24, model='large-v3', device='cuda', compute_type='float16', screen_model='auto', threads=2, batched=False),
     # api：ollama（默认，/api/chat）或 openai（OpenAI 兼容接口：llama.cpp server、LM Studio、vLLM 等）；
     # api_key_env：需要密钥时写环境变量的名字（密钥本身不写进配置）
     llm=dict(enabled=False, api='ollama', model='qwen3.5:9b', url='http://localhost:11434', max_cut=900, api_key_env=None),
@@ -111,6 +113,10 @@ def load_config(path):
     check_dirs(cfg)
     os.makedirs(cfg['work'], exist_ok=True)
     relocate(cfg, root)
+    if cfg['llm']['enabled'] and cfg['llm']['enabled'] != 'always':
+        from .asr import use_qwen
+        if use_qwen(cfg):                # 单模型：听得准，规则就能定，不再问大模型（llm.enabled: always 照旧问）
+            cfg['llm']['enabled'] = False
     return cfg
 
 
@@ -202,7 +208,7 @@ def cn2int(s):
 # 分段的叫法：第N集 / 章 / 回 / 话 / 节 / 篇 / 段（繁体也认）
 EP_UNIT = '集章回话話节節篇段'
 # 念出来的报幕里“集”常被语音识别听成这些字
-EP_UNIT_HEARD = EP_UNIT + '期级級季即籍辑輯急及吉极極几幾题題'
+EP_UNIT_HEARD = EP_UNIT + '斤页期级級季即籍辑輯急及吉极極几幾题題'
 NUM_RE = re.compile(rf'第\s*(?:([0-9]+|[零〇一二两兩三四五六七八九十百千]+)\s*[{EP_UNIT}期]|([0-9]{{2,5}})(?=\s|$))')
 
 

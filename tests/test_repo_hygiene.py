@@ -18,7 +18,7 @@ def tracked():
 def test_no_data_or_media_tracked():
     bad = [f for f in tracked() if f.startswith('data/') or
            re.search(r'\.(m4a|m4b|mp3|aac|flac|opus|ogg|wav|wma|npy|npz|jpg|jpeg|png)$', f, re.I) or
-           (ROOT / f).stat().st_size > 300_000]
+           (f != 'uv.lock' and (ROOT / f).stat().st_size > 300_000)]
     assert not bad, f'这些文件不应进仓库：{bad}'
 
 

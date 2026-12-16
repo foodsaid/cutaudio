@@ -8,7 +8,7 @@ import numpy as np
 from .common import SR, jdump, jload, load_scan, quiet_point, wpath, jload_cache
 # 语音识别和文字规则分别在 asr.py、words.py；这里照旧能用原来的名字（R.vad、R.is_chat ……）
 from .words import ANN_ANY, ANN_RE, NEAR_START, NUMBERED, OPEN_KW, PROMO_KW, PUNC, SURE_KW, WEAK_KW, _NUM, _plat, chat_score, drop_inserts, find_numbered, gap_before, greet_back, intro_before, is_chat, num_match, parse_num, sure_idx  # noqa: F401
-from .asr import ANN_PROMPT, HALLU, NEUTRAL_PROMPT, _S, _lock, _tl, asr_cached, asr_flush, asr_model, asr_segments, parroted, preload_gpu_libs, seg_words, transcribe_long, transcribe_words, vad  # noqa: F401
+from .asr import ANN_PROMPT, HALLU, NEUTRAL_PROMPT, _S, _lock, _tl, asr_cached, asr_flush, asr_model, asr_segments, parroted, preload_gpu_libs, seg_words, transcribe_long, transcribe_words, use_qwen, vad  # noqa: F401
 
 
 def ann_words(cfg, key, x):
@@ -17,6 +17,8 @@ def ann_words(cfg, key, x):
     带着示例提示时，大模型常常念完“第几集”就不往下写了——后面明明还有人声，就把后面单独识别补上
     （报幕后面是不是主播插话，全靠这一段）。"""
     words = asr_cached(cfg, key, lambda: transcribe_words(cfg, x, ANN_PROMPT))
+    if use_qwen(cfg):
+        return words                             # 下面几种补救都是针对 Whisper 的毛病
     if parroted(words):
         words = asr_cached(cfg, key + ':np', lambda: transcribe_words(cfg, x, NEUTRAL_PROMPT))
     if HALLU.search(''.join(w[0] for w in words)):
@@ -118,6 +120,11 @@ def skip_sting(seg, words, b):
 
 BOOK_END = 3  # 全书最后几集按“书尾”处理
 RV = 9       # 精修结果缓存的版本：规则改了就加 1，已做过的集按新规则重算（语音识别结果有缓存，很快）
+
+
+def rules_version(cfg):
+    """精修缓存的版本：规则改了、或者换了识别引擎（Whisper <-> Qwen3-ASR），旧结果都要重算。"""
+    return f'qwen{RV}' if use_qwen(cfg) else RV
 
 
 # 快模型的结果里，哪些标记值得换主模型重做：剪口靠语音识别、程序自己也拿不准的。
@@ -341,7 +348,7 @@ def refine_head(cfg, e, reg, x, src=None):
             _S.ann = (ep + a, ep + b)
             q, db = quiet_point(x, base + b - 0.05, base + b + min(0.45, max(0.1, gap)))
             return max(0.0, q - pre), tag + f'报幕「{t[:16]}」', flags
-        if 0.4 <= b - a <= 3.2 and gap >= 0.3:      # 补救 3 的候选：短句 + 其后有明显停顿
+        if 0.4 <= b - a <= 3.2 and gap >= 0.3 and not use_qwen(cfg):      # 补救 3 的候选：短句 + 其后有明显停顿
             st = skip_sting(seg, words, b)           # 短句后垫着过场音乐：剪到正文开口
             if st is not None:
                 q, db = quiet_point(x, base + st - 0.5, base + st - 0.05)
@@ -356,13 +363,14 @@ def refine_head(cfg, e, reg, x, src=None):
     if t_end is not None:
         _S.ann = (ep + sp[0], ep + sp[1])
     lx, sents = seg, []
-    if t_end is None and src is not None:
+    # 单模型听得准：开头这段里没有主播的话、也没有片头介绍，就是没报集数，不用再往后听两分钟
+    if t_end is None and src is not None and (not use_qwen(cfg) or chat30 or intro_before(cfg, text30)):
         from .scan import decode_range
         L = e['end'] - e['start']
         t0 = e['start'] + (base - pre)
         # 先听 2 分钟；有主播用语却还没听到集数，再听到 head_listen 为止
         chat = False
-        for long_len in (120.0, float(cfg.get('head_listen', 420))):
+        for long_len in ((60.0, 120.0) if use_qwen(cfg) else (120.0,)) + (float(cfg.get('head_listen', 420)),):
             long_len = min(long_len, max(30.0, L - (base - pre) - 60))
             if len(lx) / SR >= long_len - 1:
                 break
@@ -384,7 +392,7 @@ def refine_head(cfg, e, reg, x, src=None):
                 break
             # 有主播用语、却没有报幕收尾。规律：插话是后期拼进去的，结束后有一个长停顿才进正文。
             # 规则给一个起点（最后一句推广用语之后的第一个长停顿），大模型再给一个，互相校验。
-            last = long_len >= float(cfg.get('head_listen', 420)) - 1 or long_len < 119
+            last = long_len >= float(cfg.get('head_listen', 420)) - 1 or long_len < (59 if use_qwen(cfg) else 119)
             r = story_after_chat(cfg, lx, sents, last)
             if r:
                 q, by, agree = r
@@ -511,6 +519,8 @@ def tail_sentences(cfg, y):
     """转写集尾。叠在音乐上的结束语容易被人声过滤漏掉，所以最后 45 秒不加过滤再识别一遍补漏。"""
     m = asr_model(cfg)
     sents = transcribe_long(cfg, y)[0]
+    if use_qwen(cfg):
+        return sents
     W = len(y) / SR
     off = max(0.0, W - 45)
     last = sents[-1][1] if sents else 0.0
@@ -529,7 +539,7 @@ def end_more(cfg, y, last):
     """集尾最后一句之后还剩几秒：单独识别这一小段。叠在片尾音乐上的“感谢您的收听，请听下集”
     放在长片段里识别常被整句丢掉，单独听就认得出来。返回 [(起, 止, 文本)]（窗口内秒数）。"""
     W = len(y) / SR
-    if W - last < 2.5:
+    if W - last < 2.5 or use_qwen(cfg):
         return []
     off = max(0.0, last - 0.3)
     for vf in (True, False):
@@ -661,6 +671,9 @@ def load_windows(cfg, e):
 def refine_one(cfg, e, r, src, use_llm, has_tail_tpl, old=None):
     """精修一集，返回缓存条目 {hc, hh, fl, tc, th}。"""
     x, y = load_windows(cfg, e)
+    if use_qwen(cfg):
+        from .qwen import set_windows
+        set_windows(e, x, y)
     L = e['end'] - e['start']
     _S.ht = ''
     _S.ann = None
@@ -690,7 +703,7 @@ def refine_one(cfg, e, r, src, use_llm, has_tail_tpl, old=None):
                 fl.append('片尾和全书模板不同，由大模型判定，建议试听')
         elif note:
             fl.append(note)
-    out = dict(v=RV, hc=float(hc), hh=hh, fl=list(fl), tc=float(tc), th=th, ht=_S.ht)
+    out = dict(v=rules_version(cfg), hc=float(hc), hh=hh, fl=list(fl), tc=float(tc), th=th, ht=_S.ht)
     ann = _S.ann
     if _S.ann_pre is not None:
         # 报幕的开口在片头模板里：从那里开始（报幕念完处沿用找到的报幕，没找到就用片头结尾）
@@ -729,7 +742,7 @@ def refine_many(cfg, todo, regs, srcs, cache, cpath, use_llm, has_tail_tpl, tier
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from .scan import ensure_windows
     ensure_windows(cfg, todo)
-    n_thr = max(1, int(cfg['asr'].get('threads') or 1))
+    n_thr = asr_threads(cfg)
     t0, done = time.time(), 0
 
     def one(e):
@@ -756,9 +769,19 @@ def refine_many(cfg, todo, regs, srcs, cache, cpath, use_llm, has_tail_tpl, tier
         jdump(cache, cpath)
 
 
+def asr_threads(cfg):
+    """同时处理几集。Qwen3-ASR 靠很多集一起送显卡拼成一批才快，线程数就是一批的条数。"""
+    if use_qwen(cfg):
+        from .qwen import BATCH
+        return int(cfg['asr'].get('batch') or BATCH) * 2
+    return max(1, int(cfg['asr'].get('threads') or 1))
+
+
 def screen_model(cfg):
     """粗筛用的快模型（large-v3-turbo，约快 3 倍）：配置 asr.screen_model，auto = 本机有就用。"""
     a = cfg['asr']
+    if use_qwen(cfg):
+        return ''
     m = a.get('screen_model', 'auto')
     if m == 'auto':
         if a['device'] == 'cpu' or a['model'] != 'large-v3':
@@ -777,7 +800,7 @@ def refine_stale(cfg):
     p = wpath(cfg, 'refine_cache.json')
     if not os.path.exists(p):
         return False
-    if any(isinstance(v, dict) and v.get('v') != RV for v in jload(p).values()):
+    if any(isinstance(v, dict) and v.get('v') != rules_version(cfg) for v in jload(p).values()):
         return True
     from .skeleton import SV
     sp = wpath(cfg, 'skeleton_stats.json')
@@ -883,7 +906,10 @@ def run_refine(cfg, extra=None):
     cache = jload_cache(cpath)
     for e in [e for e in eps if not e['untouched']][-BOOK_END:]:
         e['book_end'] = True                  # 全书最后几集：片尾之前常有主播告别、推荐新书
-    todo = [e for e in eps if not e['untouched'] and (cache.get(str(e['idx'])) or {}).get('v') != RV]
+    for e in eps:
+        if 'head_end' in regs[str(e['idx'])]:
+            e['head_base'] = e['head_pre'] + regs[str(e['idx'])]['head_end']      # 片头结束处：单模型据此定开头听多长
+    todo = [e for e in eps if not e['untouched'] and (cache.get(str(e['idx'])) or {}).get('v') != rules_version(cfg)]
     screen = screen_model(cfg)
     args = (regs, srcs, cache, cpath, use_llm, has_tail_tpl)
     if todo:

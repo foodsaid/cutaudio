@@ -25,6 +25,8 @@ Issues = "https://github.com/foodsaid/cutaudio/issues"
 [project.optional-dependencies]
 # 显卡语音识别需要（没有 NVIDIA 显卡不用装，会自动退回 CPU）
 gpu = ["nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+# 单模型识别 Qwen3-ASR（推荐，要 NVIDIA 显卡、约 10 GB 显存；会装 PyTorch，约 6 GB）。没装就照旧用 Whisper
+qwen = ["qwen-asr>=0.0.6"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]

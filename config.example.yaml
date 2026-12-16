@@ -8,6 +8,7 @@ parts: auto                      # 合并时的分卷数：auto（约 35 小时�
 # export_episodes: true          # 合并时另外导出逐集文件
 # llm: {enabled: true}           # 主播的即兴插话/口播广告交给本地 Qwen 判断（需本机 Ollama）
 # llm: {enabled: true, api: openai, url: "http://localhost:8080", model: 模型名}   # 或者用 OpenAI 兼容接口（llama.cpp server、LM Studio、vLLM）
+# asr: {engine: whisper}         # 默认 auto：装了 Qwen3-ASR（安装时加 [qwen]）又有显卡就只用它一个模型、不问大模型；这样写改回 Whisper
 # tail_window: 400               # 集尾口播广告很长时加大
 # platform_words: [某听书平台]     # 这本书所在平台/App 的名字，主播口播里出现即视为插话
 # chat_words: [某粉丝团名]          # 这位主播专用的口头语

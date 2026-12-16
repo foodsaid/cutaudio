@@ -3,13 +3,13 @@
 > **English summary.** cutaudio is an offline batch tool for Chinese serialized audiobooks (hundreds to thousands of
 > episode files). It finds each book's recurring intro/outro, the "第N集" announcement and the narrator's ad-libbed
 > promos, and trims every file losslessly — same file names, same codec, no re-encoding. Optionally it splices the
-> trimmed episodes into chaptered m4b volumes. Speech recognition runs locally with faster-whisper; an optional local
-> LLM (via Ollama) handles the few cases rules can't decide. Nothing is uploaded anywhere.
+> trimmed episodes into chaptered m4b volumes. Speech recognition runs locally with Qwen3-ASR (one model, NVIDIA GPU)
+> or faster-whisper; with Whisper, an optional local LLM (via Ollama) handles the few cases rules can't decide. Nothing is uploaded anywhere.
 
 把一本有声书（几百上千个分集文件）每个文件开头的片头、结尾的片尾、主播的口播插话剪掉，成品和原始文件一一对应，
 **文件名、格式、标签、封面都不变，不转码**。也可以选择把剪好的各集拼成几卷带章节的 m4b。
 
-全程在本机离线运行：语音识别用本机的 faster-whisper，可选的大模型判断用本机 Ollama，不调用任何云端服务，不上传任何音频。
+全程在本机离线运行：语音识别用本机的 Qwen3-ASR（有 NVIDIA 显卡时推荐）或 faster-whisper，用 Whisper 时可选的大模型判断用本机 Ollama，不调用任何云端服务，不上传任何音频。
 
 ## 能做什么
 
@@ -35,14 +35,15 @@
 - Python 3.10~3.14（语音识别用的 onnxruntime 还没有 3.15 的安装包；机器上默认是 3.15 时，安装命令里加 `--python 3.13`）；ffmpeg 不用另装（随依赖自带）。
 - 推荐 NVIDIA 显卡（语音识别快很多）；没有显卡会自动改用 CPU，可以用但很慢。
 - 磁盘：语音识别模型约 4.6 GB；每本书处理时还需要约原书 2.5 倍的临时空间。
-- 可选：[Ollama](https://ollama.com) 和一个本机大模型（默认 `qwen3.5:9b`），用来判断规则定不了的主播插话。
+- 推荐：显存 12 GB 以上时装 `[qwen]`，只用 Qwen3-ASR 一个模型，剪得更准，也不需要 Ollama（多装约 6 GB 的 PyTorch，模型约 6 GB）。
+- 可选（用 Whisper 时）：[Ollama](https://ollama.com) 和一个本机大模型（默认 `qwen3.5:9b`），用来判断规则定不了的主播插话。
 - 主要在 Linux / WSL2 上使用和测试。
 
 ## 安装
 
 ```bash
 git clone https://github.com/foodsaid/cutaudio.git && cd cutaudio
-uv tool install --python 3.13 ".[gpu]"      # 装成全局命令 cutaudio / ca；没有 NVIDIA 显卡就去掉 [gpu]
+uv tool install --python 3.13 ".[gpu]"      # 装成全局命令 cutaudio / ca；没有 NVIDIA 显卡就去掉 [gpu]；单模型写 ".[gpu,qwen]"
 ca models                     # 联网时运行一次，下载语音识别模型，之后完全离线
 ```
 
@@ -157,7 +158,7 @@ uv run pytest -q           # 全部测试约 3 分钟，不需要显卡、模型
 
 ## 致谢
 
-[faster-whisper](https://github.com/SYSTRAN/faster-whisper)、[PyAV](https://github.com/PyAV-Org/PyAV)、
+[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)、[faster-whisper](https://github.com/SYSTRAN/faster-whisper)、[PyAV](https://github.com/PyAV-Org/PyAV)、
 [FFmpeg](https://ffmpeg.org)（经 [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)）、[Ollama](https://ollama.com)。
 
 ## 许可证

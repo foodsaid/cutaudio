@@ -42,7 +42,7 @@ def file_segments(cfg, s, eps, plan):
 
 
 def _sig(s, segs):
-    key = dict(v=1, src=s.get('sig'), segs=[(round(a, 3), round(b, 3)) for a, b in segs])
+    key = dict(v=2, src=s.get('sig'), segs=[(round(a, 3), round(b, 3)) for a, b in segs])
     return md5(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -95,8 +95,9 @@ def cut_file(src, dst, segs, cover, full_dur):
         fmt = out_format(src)
         if fmt:
             cmd += ['-f', fmt]
-        if fmt == 'ipod':
-            cmd += ['-movflags', '+faststart']
+        if fmt in ('ipod', 'mp4', 'mov'):
+            # 剪掉开头后时间轴从 0 开始：不归零的话文件里记着“从第 10 秒开始播”，有的播放器会先空等 10 秒
+            cmd += ['-bsf:a', 'setts=ts=TS-STARTPTS', '-movflags', '+faststart']
         r = run_ff(cmd + [tmp], capture_output=True)
         os.remove(lst)
         if r.returncode:

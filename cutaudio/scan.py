@@ -1,4 +1,5 @@
 """第 1 步：扫描输入 -> 源文件与分集清单；必要时统一编码；解码并缓存每集首尾窗口。"""
+import threading
 import os, re, glob, binascii
 from collections import defaultdict
 import numpy as np
@@ -84,7 +85,7 @@ def check_sources(cfg):
                 if f not in hits:
                     cache[os.path.basename(f)] = dict(sig=file_sig(f), lost=0.0, spans=[])
             for p, lost, spans in ex.map(damage_scan_safe, hits):
-                cache[os.path.basename(p)] = dict(sig=file_sig(p), lost=lost, spans=spans, decoded=True)
+                cache[os.path.basename(p)] = dict(sig=file_sig(p), lost=lost, spans=spans, decoded=2)
         jdump(cache, path)
     return [(os.path.basename(f), cache[os.path.basename(f)]['lost'], cache[os.path.basename(f)]['spans'])
             for f in files if cache[os.path.basename(f)]['lost'] >= 0.5]
@@ -114,16 +115,18 @@ def write_damage_list(cfg, damaged):
 
 
 def damage_scan(path):
-    """整文件解码一遍，找出解不出来的包（下载不完整时常见：一段数据全是 0）。
+    """整文件解码一遍，找出解不出来的包（下载不完整时常见：一段数据全是 0，或者后半截没有了）。
     返回 (path, 缺失秒数, [[起, 止], ...])，时间以秒计。"""
     c = av.open(path)
     st = c.streams.audio[0]
-    bad = []
+    bad, last = [], 0.0
     for p in c.demux(st):
         if p.dts is None or not p.size:
             continue
         try:
             p.decode()
+            if p.pts is not None:
+                last = float((p.pts + (p.duration or 0)) * p.time_base)
         except av.FFmpegError:
             t = float(p.pts * p.time_base) if p.pts is not None else 0.0
             d = float(p.duration * p.time_base) if p.duration else 0.0
@@ -132,6 +135,9 @@ def damage_scan(path):
             else:
                 bad.append([t, t + d])
             bad[-1].append(d)
+    full = float(st.duration * st.time_base) + float((st.start_time or 0) * st.time_base) if st.duration else 0.0
+    if 'mp4' in c.format.name and full - last > 3.0:      # 文件头写着 11 分钟，声音到 9 分钟就没了：后半截没下载下来
+        bad = [b for b in bad if b[1] < last] + [[last, full, full - last]]
     c.close()
     spans = [[round(a, 1), round(b, 1)] for a, b, *_ in bad]
     return path, round(sum(sum(x[2:]) for x in bad), 1), spans
@@ -515,11 +521,11 @@ def mark_damage(cfg, suspects, by):
     path = wpath(cfg, 'damage.json')
     cache = jload_cache(path)
     todo = [s['orig'] for s in suspects
-            if cache.get(os.path.basename(s['orig']), {}).get('sig') != s['sig'] or not cache[os.path.basename(s['orig'])].get('decoded')]
+            if cache.get(os.path.basename(s['orig']), {}).get('sig') != s['sig'] or cache[os.path.basename(s['orig'])].get('decoded') != 2]
     if todo:
         with pool(min(16, len(todo))) as ex:
             for p, lost, spans in ex.map(damage_scan, todo):
-                cache[os.path.basename(p)] = dict(sig=file_sig(p), lost=lost, spans=spans, decoded=True)
+                cache[os.path.basename(p)] = dict(sig=file_sig(p), lost=lost, spans=spans, decoded=2)
         jdump(cache, path)
     lines = []
     for s in suspects:
@@ -557,8 +563,17 @@ def forget_changed(cfg, sources, by):
     print(f'有 {len(idxs)} 集的源文件换过，已清掉这些集的旧识别结果')
 
 
+_decoding = threading.Lock()
+
+
 def decode_range(path, spp, t0, t1):
-    """按包序号精确解码源文件的 [t0,t1) 秒，返回 16k 单声道 float32。"""
+    """按包序号精确解码源文件的 [t0,t1) 秒，返回 16k 单声道 float32。
+    一次只解一个：逐包数过去是纯 Python 的活，几十个线程同时解会互相抢全局锁，慢上百倍；排队反而每个只要零点几秒。"""
+    with _decoding:
+        return _decode_range(path, spp, t0, t1)
+
+
+def _decode_range(path, spp, t0, t1):
     n0, n1 = max(0, int(t0 / spp) - 4), int(t1 / spp)
     c = av.open(path); st = c.streams.audio[0]
     rs = av.AudioResampler(format='s16', layout='mono', rate=SR)

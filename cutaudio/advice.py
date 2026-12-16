@@ -39,7 +39,7 @@ def questions(p):
             if x is not None and med is not None:
                 out.append((part, 'over' if x > med else 'left', f'剪了 {x:.0f} 秒，全书一般 {med:.0f} 秒'))
             continue
-        if any(k in f for k in ('切点可能偏早', '片头口播已剪', '书尾告别')) or ('插话' in f and '大模型判定' in f):
+        if any(k in f for k in ('切点可能偏早', '重听和预期对不上', '片头口播已剪', '书尾告别')) or ('插话' in f and '大模型判定' in f):
             out.append(('tail' if ('片尾' in f or '书尾' in f) else 'head', 'over', f))
         elif '片尾和全书模板不同' in f:
             out.append(('tail', 'over', f))
@@ -71,6 +71,8 @@ def transcript(cfg, p, e, src, part):
     from .scan import decode_range
     from . import refine as R
     a, b = windows(p)[part]
+    if R.use_qwen(cfg):                       # 听得准，剪口两边各半分钟就够
+        a, b = (0.0, min(p['dur'], p['head_cut'] + 30.0)) if part == 'head' else (max(0.0, p['tail_cut'] - 30.0), p['dur'])
 
     def _tr():
         x = decode_range(src['path'], src['spp'], e['start'] + a, e['start'] + b)
@@ -151,6 +153,9 @@ def judge(cfg, p, part, ask, rows):
             ans = _ask(cfg, part, rows)
         except Exception:
             ans = None
+    from .refine import use_qwen
+    if ans is None and use_qwen(cfg):
+        return by_text(cfg, part, ask, rows, near, host)
     if ans is None:
         if ask == 'left' and rule_chat_kept:
             return dict(verdict='left', why='留下的部分里有主播用语（规则）', line=None)
@@ -182,6 +187,30 @@ def judge(cfg, p, part, ask, rows):
     if ask == 'left' and rule_chat_kept and not ans.get('kept_has_chat'):
         return dict(verdict='unsure', why='规则看到主播用语，大模型认为是正文', line=None)
     return dict(verdict='ok', why=why or '复核没发现问题', line=None)
+
+
+def by_text(cfg, part, ask, rows, near, host):
+    """单模型不问大模型：听得准，看文字就够。剪口旁边留下的有主播的话 -> left；
+    剪掉的部分里，紧挨着正文（停顿不到 2 秒）的一串话里一句主播的话也没有 -> over；都不是 -> ok。"""
+    from .refine import is_chat
+    from .skeleton import norm
+    k = next((i for i, r in enumerate(rows) if r in near and host(r)), None)
+    if is_chat(cfg, ''.join(r['text'] for r in near)):
+        return dict(verdict='left', why='留下的部分里有主播用语', line=k)
+    side = rows if part == 'tail' else rows[::-1]
+    c = next((i for i, r in enumerate(side) if not r['kept']), None)
+    if c:
+        run, prev = [], side[c - 1]
+        for r in side[c:]:
+            gap = r['t0'] - prev['t1'] if part == 'tail' else prev['t0'] - r['t1']
+            if gap >= 2.0 or host(r):
+                break
+            run.append(r)
+            prev = r
+        if sum(len(norm(r['text'])) for r in run) > 6 and not (part == 'head' and c + len(run) < len(side)):
+            last = run[-1]
+            return dict(verdict='over', why='剪掉的话紧挨着正文，又不像主播的话', line=rows.index(last))
+    return dict(verdict='ok', why='剪口两边的文字没发现问题', line=None)
 
 
 def suggest(cfg, p, part, v, rows):
@@ -239,6 +268,10 @@ def build(cfg, plan=None, progress=True):
     if R._S.tier:
         from .asr import release_main
         release_main()
+    if R.use_qwen(cfg):                       # 单模型：先一起转写好（拼成一批才快），下面逐处看文字
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(R.asr_threads(cfg)) as ex:
+            list(ex.map(lambda z: transcript(cfg, z[0], eps[z[0]['idx']], srcs[eps[z[0]['idx']]['src']], z[1][0]), todo))
     try:
         for k, (p, (part, ask, reason)) in enumerate(todo):
             e = eps[p['idx']]

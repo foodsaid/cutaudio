@@ -102,12 +102,30 @@ def _load_model(cfg, name, workers):
     return WhisperModel(model_path(name, download=True), **kw)     # 先用本机已下载的（离线可用、不联网检查更新），没有才下载
 
 
+def use_qwen(cfg):
+    """这本书用不用单模型 Qwen3-ASR：配置 asr.engine = qwen / whisper / auto（默认：装了、有显卡、模型在本机就用）。"""
+    a = cfg.get('asr') or {}
+    e = a.get('engine', 'whisper')
+    if e != 'auto':
+        return e == 'qwen'
+    if a.get('device') == 'cpu':
+        return False
+    if '_qwen' not in cfg:
+        from . import qwen
+        cfg['_qwen'] = qwen.ready(a.get('qwen_model') or 'Qwen/Qwen3-ASR-1.7B')
+    return cfg['_qwen']
+
+
 def asr_workers(cfg):
     return max(1, int(cfg['asr'].get('workers') or 1))
 
 
 def asr_model(cfg):
     global _asr
+    if use_qwen(cfg):
+        from . import qwen
+        a = cfg['asr']
+        return qwen.Bound(cfg, qwen.engine(a.get('qwen_model') or 'Qwen/Qwen3-ASR-1.7B', a.get('batch') or qwen.BATCH))
     with _lock:
         if _S.tier:
             if _S.tier not in _asr_by:
@@ -226,7 +244,10 @@ def _store(cfg):
 
 def asr_cached(cfg, key, fn):
     """语音识别结果落盘：以后只改规则时不必重新识别。粗筛模型的结果单独记（键前加模型名）。每条识别完立刻写入。"""
-    if _S.tier:
+    if use_qwen(cfg):
+        from .qwen import QV
+        key = f'qwen{QV}|{key}'
+    elif _S.tier:
         key = f'{_S.tier}|{key}'
     st = _store(cfg)
     miss = object()
@@ -262,6 +283,8 @@ def _tl(cfg, x, off=0.0, vf=True, prompt=NEUTRAL_PROMPT):
 def transcribe_long(cfg, x):
     """长片段转写。Whisper 偶尔会整段丢掉几十秒或在开头幻听，所以转写里出现 8 秒以上的空档就单独补识别一次。"""
     segs = _tl(cfg, x)
+    if use_qwen(cfg):                        # 不会整段丢掉，听一遍就够
+        return [(a, b, t) for a, b, t, _ in segs], [w for z in segs for w in z[3]]
     W = len(x) / SR
     edges = [0.0] + [v for a, b, _, _ in segs for v in (a, b)] + [W]
     for g0, g1 in list(zip(edges[::2], edges[1::2])):
@@ -282,6 +305,11 @@ def transcribe_long(cfg, x):
 
 def download_models():
     """cutaudio models：联网下载语音识别模型 large-v3 和快模型 large-v3-turbo，之后可完全离线。"""
+    from . import qwen
+    if qwen.installed():                       # 装了单模型就下载它；Whisper 用不着
+        for m in ('Qwen/Qwen3-ASR-1.7B', qwen.ALIGNER):
+            print(f'{m} -> {qwen.model_dir(m, download=True)}', flush=True)
+        return
     bad = []
     for m in ('large-v3', 'large-v3-turbo'):
         p = model_path(m, download=True)

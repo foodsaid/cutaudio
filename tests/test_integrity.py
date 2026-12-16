@@ -80,3 +80,20 @@ def test_shared_generic_char_is_not_same_book():
 def test_number_after_spoken_credits():
     assert I.spoken_num('《示例书》改编自某网同名小说，某作者原著，某工作室制作。第一百二十五集。此时') == 125
     assert I.spoken_num('他说第三句话的时候') is None
+
+
+def test_truncated_m4a_is_reported(tmp_path):
+    """后半截没下载下来：文件头还写着全长，声音提前没了，要报缺了多少。"""
+    import subprocess
+
+    import imageio_ffmpeg
+
+    from cutaudio.scan import damage_scan
+    ok, cut = tmp_path / 'ok.m4a', tmp_path / 'cut.m4a'
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-f', 'lavfi', '-i', 'anoisesrc=d=40:a=0.1', '-c:a', 'aac', '-movflags', '+faststart', str(ok)],
+                   check=True)
+    data = ok.read_bytes()
+    cut.write_bytes(data[:len(data) // 2])
+    assert damage_scan(str(ok))[1] == 0
+    _, lost, spans = damage_scan(str(cut))
+    assert 15 < lost < 25 and spans[-1][1] > 39
