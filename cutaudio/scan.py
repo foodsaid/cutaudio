@@ -533,7 +533,8 @@ def mark_damage(cfg, suspects, by):
         if not d or d['lost'] < 0.5:
             continue
         for e in by[s['key']]:
-            t0, t1 = e['start'], e['end'] or 1e9
+            # 文件里最后一集不按 end 截：end 是实际解出来的长度，后半截没下载下来时缺的正好在它后面
+            t0, t1 = e['start'], 1e9 if e is by[s['key']][-1] else e['end'] or 1e9
             sp = [[max(a, t0) - t0, min(b, t1) - t0] for a, b in d['spans'] if b > t0 and a < t1]
             if sp:
                 lost = d['lost'] * sum(b - a for a, b in sp) / max(1e-6, sum(b - a for a, b in d['spans']))

@@ -97,3 +97,16 @@ def test_truncated_m4a_is_reported(tmp_path):
     assert damage_scan(str(ok))[1] == 0
     _, lost, spans = damage_scan(str(cut))
     assert 15 < lost < 25 and spans[-1][1] > 39
+
+
+def test_missing_second_half_is_counted_in_full(make_cfg, monkeypatch):
+    """声音到 125 秒就没了、文件头写着 736 秒：要报缺 10 分钟，不能按解出来的长度截成 0 秒。"""
+    from cutaudio import scan
+    from cutaudio.common import wpath
+    cfg = make_cfg()
+    src = dict(orig='/x/第66集.m4a', key='k', sig='1')
+    with open(wpath(cfg, 'damage.json'), 'w', encoding='utf-8') as f:
+        f.write('{"第66集.m4a": {"sig": "1", "lost": 610.6, "spans": [[125.6, 736.1]], "decoded": 2}}')
+    e = dict(start=0.0, end=125.6, numstr='66', title='')
+    scan.mark_damage(cfg, [src], {'k': [e]})
+    assert e['damage'] == dict(lost=610.6, spans=[[125.6, 736.1]])
