@@ -70,7 +70,7 @@ def replan(cfg, n):
     from cutaudio import refine as R
     from cutaudio import skeleton as K
     from cutaudio import store
-    cfg0, tmp = cfg, tempfile.mkdtemp(prefix='cutaudio-baseline-')
+    cfg0, tmp = cfg, tempfile.mkdtemp(prefix='.tmp-', dir=os.path.dirname(base_path(cfg)))      # 全书重做时要几十 GB，/tmp 常放不下
     try:
         for f in ('scan.json', 'analysis.json', 'refine_cache.json', 'skeleton.json', 'skeleton_cache.json'):
             if os.path.exists(wpath(cfg, f)):

@@ -119,7 +119,7 @@ def skip_sting(seg, words, b):
 
 
 BOOK_END = 3  # 全书最后几集按“书尾”处理
-RV = 9       # 精修结果缓存的版本：规则改了就加 1，已做过的集按新规则重算（语音识别结果有缓存，很快）
+RV = 10      # 精修结果缓存的版本：规则改了就加 1，已做过的集按新规则重算（语音识别结果有缓存，很快）
 
 
 def rules_version(cfg):
@@ -267,12 +267,34 @@ def ann_before(cfg, e, x, base):
     return hit
 
 
+def ann_then_sting(cfg, e, x, base):
+    """这一集是不是开口就报“第N集（+标题）”，后面才是每集一样的音乐：那段音乐是报幕后的过场，不是片头。
+    指纹分不出两者，当片头剪会连报幕、甚至音乐后的头几个字一起剪掉。
+    开口第一段话要短、后面隔着 1.5 秒以上没人说话，这段话又是和集数对得上的报幕才算。"""
+    pre = e['head_pre']
+    vs = vad(x[int(pre * SR):int((base + 3.0) * SR)])
+    if not vs:
+        return False
+    a, b = vs[0]
+    for s, t in vs[1:]:
+        if s - b >= 1.5:
+            break
+        b = t
+    if b - a > 8.0 or pre + b > base - 1.5:
+        return False
+    clip = np.concatenate([x[int(max(0.0, pre + a - 0.3) * SR):int((pre + b + 0.3) * SR)], np.zeros(SR // 2, np.float32)])
+    t = PUNC.sub('', ''.join(w[0] for w in ann_words(cfg, f"hs{e['idx']}:{base:.2f}", clip)))
+    return bool(ANN_RE.match(t)) and num_match(parse_num(t), int(e['num']), near=NEAR_START)
+
+
 def refine_head(cfg, e, reg, x, src=None):
     """x：头部窗口 PCM(float)。返回 (剪到本集第几秒, 说明, 标记列表)。
     规则：片头之后一直“听”到与集数相符的报幕为止；中间主播的插话一并剪掉。"""
     pre = e['head_pre']
     has_intro = 'head_end' in reg
     base = pre + reg['head_end'] if has_intro else pre
+    if has_intro and ann_mode(cfg) != 'off' and ann_then_sting(cfg, e, x, base):
+        has_intro, base, reg = False, pre, {}     # 当作没有片头，按“报幕 + 过场音乐”处理
     flags = []
     if reg.get('head_note'):
         flags.append(reg['head_note'])

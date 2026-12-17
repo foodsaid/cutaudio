@@ -401,3 +401,42 @@ def test_batched_asr_is_opt_in(monkeypatch):
     assert run == m.transcribe and kw == dict(vad_filter=True)
     run, kw = A._engine({'asr': {'batched': True}}, dict(vad_filter=False))
     assert run == m.transcribe                                   # 不做人声过滤：批量识别不适用，照旧
+
+
+def _ann_then_music(monkeypatch, said, gap_to=9.1):
+    """开口 1~5 秒说 said，然后是每集一样的过场音乐（被指纹当成片头，到 10.3 秒），正文 gap_to 秒开口。"""
+    x = R.np.zeros(75 * R.SR, R.np.float32)
+    story = [['场', gap_to, gap_to + 0.2], ['中', gap_to + 0.2, gap_to + 0.4], ['安静', gap_to + 0.4, gap_to + 0.8]]
+    ann = [[c, 1.0 + 0.3 * i, 1.3 + 0.3 * i] for i, c in enumerate(said)]
+    monkeypatch.setattr(R, 'asr_cached', lambda cfg, key, fn: ann if key.startswith('hs') else
+                        [w for w in ann + story] if key.endswith(':0.00') else [['安静', 0.0, 0.4]])
+    spoken = [(1.0, 2.8), (3.3, 1.0 + 0.3 * len(said)), (gap_to, gap_to + 8.0)]
+
+    def vad(y, min_sil=120):
+        off = 0.0 if len(y) > 12 * R.SR else None
+        return [(a, min(b, len(y) / R.SR)) for a, b in spoken if a < len(y) / R.SR] if off is not None else []
+    monkeypatch.setattr(R, 'vad', vad)
+    cfg = dict(platform_words=[], chat_words=[], llm=dict(enabled=False), book=dict(title='示例书'), asr=dict(engine='whisper', model='large-v3'))
+    e = dict(idx=801, num=802, numstr='0802', title='一败涂地', head_pre=0.0, start=0.0, end=600.0)
+    return cfg, e, x
+
+
+def test_music_after_announcement_is_not_an_intro(monkeypatch):
+    """先报幕、后放过场音乐的书：音乐每集一样，指纹当成片头，把报幕和音乐后的头几个字都剪了。"""
+    cfg, e, x = _ann_then_music(monkeypatch, '第八百零一集一败涂地')
+    R._S.ann = None
+    cut, how, flags = R.refine_head(cfg, e, dict(head_end=10.3), x)
+    assert not how.startswith('片头') and '第八百零一集' in how
+    assert R.keep_variant(e, x, cut, how, R._S.ann)['hk'] < 1.0               # 从报幕开口处留起
+    assert cut <= 9.2                                                         # 报幕也剪的话，不碰正文
+    # 开口说的不是报幕（片头介绍），或者集数对不上：照旧当片头
+    for said in ('欢迎收听有声小说示例书', '第五百五十集一败涂地'):
+        cfg, e, x = _ann_then_music(monkeypatch, said)
+        assert not R.ann_then_sting(cfg, e, x, 10.3)
+    # 音乐后头一句太短、人声检测没听到：一样算
+    cfg, e, x = _ann_then_music(monkeypatch, '第八百零一集一败涂地')
+    monkeypatch.setattr(R, 'vad', lambda y, min_sil=120: [(1.0, 2.8), (3.3, 4.0)])
+    assert R.ann_then_sting(cfg, e, x, 10.3)
+    # 报幕后紧接正文、没有音乐：不归这条管
+    cfg, e, x = _ann_then_music(monkeypatch, '第八百零一集一败涂地', gap_to=4.6)
+    assert not R.ann_then_sting(cfg, e, x, 10.3)

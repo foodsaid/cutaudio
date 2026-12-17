@@ -7,7 +7,7 @@ from collections import defaultdict
 from .common import jload, wpath
 
 N = 60                # 抽多少集
-MIN_CUT = 0.5         # 剪掉不到这么多秒的不算“要剪”
+MIN_CUT = 2.5         # 剪掉不到这么多秒的不算“要剪”：只是开口前的空白，听不听都一样
 
 
 def mini(cfg):
@@ -21,12 +21,18 @@ def cut_secs(p):
     return p['head_cut'], p['dur'] - p['tail_cut'], sum(b - a for a, b in p.get('cuts') or [])
 
 
+def doubtful(p):
+    """值得人听一下的（“报幕后无明显停顿”这类只是记录情况，不算）。"""
+    from .advice import questions
+    return any(ask != 'check' for _, ask, _ in questions(p))
+
+
 def judge(plan, total):
     """plan：抽到的集的剪切方案，total：全书几集。返回 dict(kind, n, cut, unsure, minutes, head, tail)。
     kind：none 不用剪 / few 只有少数几集要剪 / most 大多数集要剪。"""
     rows = [cut_secs(p) for p in plan]
     cut = [r for r in rows if max(r) > MIN_CUT]
-    unsure = [p for p in plan if [f for f in p['flags'] if f != '保留原样']]
+    unsure = [p for p in plan if doubtful(p)]
 
     def mid(xs):
         xs = sorted(x for x in xs if x > MIN_CUT)
@@ -56,8 +62,7 @@ def lines(name, plan, total, sk=None):
     for nm, k in (('开头', 'head'), ('结尾', 'tail')):
         out.append(f"  {nm}：" + (f"{j[k + '_n']} 集要剪，一般剪 {j[k]:.0f} 秒" if j[k + '_n'] else '不用剪') +
                    (f"，固定的话：“{sk[k + '_examples'][0]}”" if sk and sk.get(k + '_examples') else ''))
-    top = [p for p in sorted(plan, key=lambda p: -max(cut_secs(p))) if max(cut_secs(p)) > MIN_CUT or
-           [f for f in p['flags'] if f != '保留原样']][:3]
+    top = [p for p in sorted(plan, key=lambda p: -max(cut_secs(p))) if max(cut_secs(p)) > MIN_CUT or doubtful(p)][:3]
     out.append('  可以打开原文件听这几处（都是准备剪掉的）：' if j['cut'] else '  程序拿不准的：')
     for p in top:
         a, b, c = cut_secs(p)
