@@ -70,6 +70,7 @@ pip install "cutaudiobook[gpu]"   # 或 uv tool install --python 3.13 "cutaudiob
 ```
 
 ```bash
+ca look "books/示例书.某作者.演播某主播.2020.AAC.96kbps"   # 可选：先抽 60 集看看要不要剪、大约剪多少（一两分钟）
 ca auto "books/示例书.某作者.演播某主播.2020.AAC.96kbps"   # 第一次：登记并一条命令做完
 ca auto 示例书                                            # 以后写书名开头就行；中断后再运行会接着做
 ca auto 示例书 --merge                                    # 另外拼成带章节的 m4b（放在 output/书名/合并/）
@@ -128,6 +129,7 @@ ca ui 示例书                    # 在本机开核对网页：逐处试听成�
 | `words.py` | 文字规则：主播用语、推广关键词、报幕“第 N 集”和集数匹配 |
 | `refine.py` | 精修每集的开头、结尾，拼出全书剪切方案 |
 | `skeleton.py` | 全书骨架：学每集固定的开场白、结束语，按它逐集核对剪口 |
+| `look.py` | `ca look`：抽样看这本书要不要剪 |
 | `integrity.py` / `advice.py` | 集数核对；复核拿不准的剪口、写核对建议 |
 | `trim.py` / `export.py` | 逐个修剪导出；合并成 m4b |
 | `verify.py` / `notes.py` | 校验成品；写“需要核对.txt” |
@@ -142,7 +144,7 @@ uv run pytest -q           # 全部测试约 3 分钟，不需要显卡、模型
 ```
 
 - **规则**（`tests/test_rules.py`、`test_skeleton.py`、`test_advice.py` 等）：改判断规则时先加一条“以前判错的例子”，再改代码。
-  改规则前最好在几本不同的书上跑一遍，确认剪口只在该变的地方变。
+  改规则前后在几本真书上比一下剪口：`python scripts/baseline.py save` 存基准，改完 `check`（见 docs/回归样本.md）。
 - **回归样本**（`tests/cases/*.yaml`）：真实遇到过的文件名样子、开头结尾难例（名字都换成占位名）。遇到新问题先在这里加一条，
   怎么加见 [docs/回归样本.md](docs/回归样本.md)。
 - **全流程**（`tests/test_pipeline.py`、`test_auto.py`）：用程序生成的噪声合成一本小书，跑完扫描、找模板、定切点、导出、校验。

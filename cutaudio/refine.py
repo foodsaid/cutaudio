@@ -1026,6 +1026,8 @@ def finish_plan(cfg, plan, eps, srcs, extra=None):
             w.writerow([p['num'], p['title'], p['dur'], p['head_cut'], p['head_how'], round(p['dur'] - p['tail_cut'], 2),
                         p['tail_how'], round(sum(b - a for a, b in p.get('cuts') or []), 2), '；'.join(p['flags'])])
     cut_h = sum(p['head_cut'] for p in plan); cut_t = sum(p['dur'] - p['tail_cut'] for p in plan)
+    if cfg.get('_look'):
+        return                  # 抽样看一遍（ca look）：结论由它自己说，这里的文件看完就删
     flagged = [p for p in plan if [f for f in p['flags'] if f not in ('保留原样', '已人工确认')]]
     print(f"开头共剪 {cut_h / 60:.1f} 分钟（{sum(1 for p in plan if p['head_cut'] > 0)} 集），"
           f"结尾共剪 {cut_t / 60:.1f} 分钟（{sum(1 for p in plan if p['dur'] - p['tail_cut'] > 0.01)} 集）")

@@ -487,6 +487,20 @@ def write_report(cfg, info, t0):
 
 # ---------- 主流程 ----------
 
+def open_book(target, parts=None, episodes=False):
+    """书的文件夹 -> 配置文件路径（没登记过的先登记）；本来就是配置文件的原样返回。"""
+    if not os.path.isdir(target):
+        return target
+    from .new import locate, run_new
+    _, _, cfg_path, _ = locate(target)
+    if os.path.exists(cfg_path):
+        print(f'   沿用已有配置 {cfg_path}')
+        follow_moved_book(cfg_path, target)
+    else:
+        run_new(target, parts=parts or 'auto', episodes=episodes, hint=False)
+    return cfg_path
+
+
 def run_auto(target, parts=None, episodes=False, yes=False, allow_damaged=False, merge=False):
     ask = Asker(yes)
     t0 = time.time()
@@ -495,16 +509,7 @@ def run_auto(target, parts=None, episodes=False, yes=False, allow_damaged=False,
 
     banner(1, N, '登记')
     target = resolve_target(target)
-    if os.path.isdir(target):
-        from .new import locate, run_new
-        _, _, cfg_path, _ = locate(target)
-        if os.path.exists(cfg_path):
-            print(f'   沿用已有配置 {cfg_path}')
-            follow_moved_book(cfg_path, target)
-        else:
-            run_new(target, parts=parts or 'auto', episodes=episodes, hint=False)
-    else:
-        cfg_path = target
+    cfg_path = open_book(target, parts, episodes)
     cfg = load_config(cfg_path)
     cfg['_path'] = os.path.relpath(cfg_path)
     cfg['_allow_damaged'] = allow_damaged

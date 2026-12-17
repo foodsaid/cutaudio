@@ -18,6 +18,26 @@ def load_fps(cfg, eps, side):
         return list(ex.map(_fp, paths, chunksize=8))
 
 
+class Fps:
+    """各集的指纹，用到哪些集才算哪些：指纹占了这一步几乎全部时间，而找模板只看几十集。"""
+    def __init__(self, cfg, eps, side):
+        self.cfg, self.eps, self.side, self.got = cfg, eps, side, {}
+
+    def need(self, idxs):
+        miss = [i for i in idxs if i not in self.got]
+        if miss:
+            self.got.update(zip(miss, load_fps(self.cfg, [self.eps[i] for i in miss], self.side)))
+
+    def __getitem__(self, i):
+        self.need([i])
+        return self.got[i]
+
+
+def picked(idxs):
+    """找模板时抽哪些集两两比对。"""
+    return sorted({idxs[int(round(k))] for k in np.linspace(0, len(idxs) - 1, min(40, len(idxs)))})
+
+
 def pm(b):
     return b.astype(np.float32) * 2 - 1
 
@@ -80,7 +100,7 @@ def discover(fps, idxs, existing, clip, max_new=8):
     """在 idxs 这些集里抽样两两比对，提炼新的模板（细分辨率切片）。"""
     if len(idxs) < 2:
         return []
-    S = sorted({idxs[int(round(k))] for k in np.linspace(0, len(idxs) - 1, min(40, len(idxs)))})
+    S = picked(idxs)
     cands = []
     for k in range(len(S)):
         A = pm(fps[S[k]])
@@ -190,7 +210,7 @@ def run_analyze(cfg):
     summary, fpsd, wld, tpl = {}, {}, {}, {}
     # 第一轮：分别在集首、集尾发现模板
     for side in ('head', 'tail'):
-        fps = load_fps(cfg, eps, side)
+        fps = Fps(cfg, eps, side)
         wl = [len(np.load(wpath(cfg, 'win', f"{e['idx']:05d}_{side}.npy"), mmap_mode='r')) / SR for e in eps]
         if side == 'head':
             clip = lambda i, fps=fps: (int(eps[i]['head_pre'] * FFPS), len(fps[i]))
@@ -198,9 +218,12 @@ def run_analyze(cfg):
             clip = lambda i, fps=fps: (0, len(fps[i]) - int(eps[i]['tail_post'] * FFPS))
         templates, hit, todo = [], set(), list(active)
         for rnd in range(4):
+            if len(todo) > 1:
+                fps.need(picked(todo))
             new = discover(fps, todo, templates, clip)
             if not new:
-                break
+                break                             # 第一轮就没有：这一头没有固定的片头片尾，其余的集不用算指纹
+            fps.need(active)
             templates += consensus(fps, todo[::max(1, len(todo) // 240)], new)
             for i in active:
                 if i not in hit and region(side, locate(fps[i], templates), wl[i], eps[i]['head_pre'], eps[i]['tail_post']):
@@ -225,6 +248,8 @@ def run_analyze(cfg):
     for side in ('head', 'tail'):
         fps, wl = fpsd[side], wld[side]
         n, lens, scs, notes = 0, [], [], 0
+        if allt:
+            fps.need(active)
         for i in active:
             e = eps[i]
             r = region(side, locate(fps[i], allt), wl[i], e['head_pre'], e['tail_post']) if allt else None

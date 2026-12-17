@@ -8,6 +8,8 @@
                    这种方式遇到集数不连续、原始文件不完整等会停下来问（--yes 全按默认）
   cutaudio auto   书A 书B ... | 全部   多本排队，一本接一本做、不提问；停下的书记下原因接着做下一本，
                    最后写“排队结果.txt”（全部 = books/ 下所有文件夹，已做完的几秒就跳过）
+  cutaudio look   books/书的文件夹   先看看要不要剪：抽 60 集做一遍，几分钟告诉你要不要剪、大约剪多少、剪的是什么话。
+                   不写成品；看完再决定跑不跑 auto
   cutaudio new    books/书的文件夹 [--parts N] [--episodes] [--force]   登记新书，生成 configs/书名.yaml
   cutaudio run    configs/书名.yaml [--parts N]   一次跑完 scan analyze refine export
   cutaudio scan | analyze | refine | verify  configs/书名.yaml       分步执行
@@ -77,6 +79,7 @@ class Parser(argparse.ArgumentParser):
 COMMANDS = {
     'auto':    dict(pos=[('targets', '+', '书的文件夹/书名，可以写几本，或“全部”')],
                     flags=['yes', 'merge', 'parts', 'episodes', 'allow-damaged']),
+    'look':    dict(pos=[('target', None, '书的文件夹/书名')], flags=[]),
     'new':     dict(pos=[('target', None, '书的文件夹')], flags=['parts', 'episodes', 'force']),
     'run':     dict(pos=[('target', None, '书名或配置文件')], flags=['parts', 'merge', 'force']),
     'scan':    dict(pos=[('target', None, '书名或配置文件')], flags=['merge']),
@@ -190,6 +193,15 @@ def dispatch(a):
             run_queue(targets, **kw)
         else:
             run_auto(targets[0], yes=a.yes, **kw)
+        return
+    if cmd == 'look':
+        from .auto import open_book
+        from .look import run_look
+        cfg = load_config(open_book(resolve_target(a.target)))
+        t = time.time()
+        with book_lock(cfg, 'ca look'), book_log(cfg, 'ca look'):
+            run_look(cfg)
+            print(f'[look 用时 {time.time() - t:.0f} 秒]', flush=True)
         return
     if cmd == 'new':
         from .new import run_new

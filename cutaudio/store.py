@@ -86,6 +86,14 @@ def store(cfg):
     return st
 
 
+def close_book(cfg):
+    """关掉这本书的数据库（要删它所在的文件夹之前；Windows 上开着就删不掉）。"""
+    with _open_lock:
+        st = _open.pop(os.path.join(cfg['work'], DB_NAME), None)
+    if st:
+        st.close()
+
+
 def close_all():
     with _open_lock:
         for st in _open.values():
