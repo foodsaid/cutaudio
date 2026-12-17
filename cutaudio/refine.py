@@ -284,7 +284,23 @@ def ann_then_sting(cfg, e, x, base):
         return False
     clip = np.concatenate([x[int(max(0.0, pre + a - 0.3) * SR):int((pre + b + 0.3) * SR)], np.zeros(SR // 2, np.float32)])
     t = PUNC.sub('', ''.join(w[0] for w in ann_words(cfg, f"hs{e['idx']}:{base:.2f}", clip)))
-    return bool(ANN_RE.match(t)) and num_match(parse_num(t), int(e['num']), near=NEAR_START)
+    m = ANN_RE.match(t)
+    if not m:
+        return False
+    if num_match(parse_num(t), int(e['num']), near=NEAR_START):
+        return True
+    title = PUNC.sub('', e.get('title') or '')                # 集数报错了、标题对得上：也是本集的报幕
+    return len(title) >= 3 and difflib.SequenceMatcher(None, t[m.end():], title).ratio() >= 0.7
+
+
+def story_over_intro(e, x, base):
+    """纯音乐片头的尾巴压着正文开口：片头里从没有人说话，直到结束前 1.5 秒内才开口，那就是正文。返回开口处或 None。"""
+    pre = e['head_pre']
+    vs = vad(x[int(pre * SR):int((base + 1.0) * SR)])
+    if not vs or vs[-1][1] <= base - pre + 0.1:       # 没人说话，或者片头结束前就说完了
+        return None
+    s = pre + vs[0][0]
+    return s if base - 1.5 <= s < base - 0.1 else None
 
 
 def refine_head(cfg, e, reg, x, src=None):
@@ -295,6 +311,10 @@ def refine_head(cfg, e, reg, x, src=None):
     base = pre + reg['head_end'] if has_intro else pre
     if has_intro and ann_mode(cfg) != 'off' and ann_then_sting(cfg, e, x, base):
         has_intro, base, reg = False, pre, {}     # 当作没有片头，按“报幕 + 过场音乐”处理
+    elif has_intro:
+        s = story_over_intro(e, x, base)
+        if s is not None:
+            base = max(pre, s - 0.3)
     flags = []
     if reg.get('head_note'):
         flags.append(reg['head_note'])
@@ -465,6 +485,17 @@ def story_after(cfg, e, y, t):
     return len(txt) >= 4 and not is_chat(cfg, txt) and len(set(kw.findall(txt))) < 2
 
 
+def over_music(y, raw):
+    """片尾音乐垫在最后一句正文下面就响起来了：指纹定的剪口会落在这句话中间。
+    剪口处正有人说话、1.5 秒内说完、其后到结尾再没有人声时，返回这句话说完的时间，否则 None
+    （其后还有人声的，是念出来的片尾，照旧剪）。"""
+    vs = vad(y[int(max(0.0, raw - 6) * SR):])
+    if not vs:
+        return None
+    a, b = vs[-1][0] + max(0.0, raw - 6), vs[-1][1] + max(0.0, raw - 6)
+    return b if a < raw - 0.1 and raw + 0.1 < b <= raw + 1.5 else None
+
+
 def refine_tail(cfg, e, reg, y, src=None):
     """y：尾部窗口 PCM(float)。返回 (从本集第几秒开始剪, 说明, 标记列表)。"""
     L = e['end'] - e['start']
@@ -501,6 +532,9 @@ def refine_tail(cfg, e, reg, y, src=None):
             how = f'片尾+过场音效{raw - cut:.1f}s'
         else:
             cut, _ = quiet_point(y, raw - 0.25, raw + 0.1)
+            end = over_music(y, raw)
+            if end is not None:
+                cut, _ = quiet_point(y, end + 0.1, min(end + 0.5, len(y) / SR))
     # 固定片尾之前的 30 秒里如果确有主播用语，才让大模型找出插话从哪一句开始
     if cfg['llm']['enabled'] and raw > 8:
         lo = max(0.0, raw - 30)

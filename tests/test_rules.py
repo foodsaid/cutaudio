@@ -430,7 +430,7 @@ def test_music_after_announcement_is_not_an_intro(monkeypatch):
     assert R.keep_variant(e, x, cut, how, R._S.ann)['hk'] < 1.0               # 从报幕开口处留起
     assert cut <= 9.2                                                         # 报幕也剪的话，不碰正文
     # 开口说的不是报幕（片头介绍），或者集数对不上：照旧当片头
-    for said in ('欢迎收听有声小说示例书', '第五百五十集一败涂地'):
+    for said in ('欢迎收听有声小说示例书', '第五百五十集别的标题'):
         cfg, e, x = _ann_then_music(monkeypatch, said)
         assert not R.ann_then_sting(cfg, e, x, 10.3)
     # 音乐后头一句太短、人声检测没听到：一样算
@@ -440,3 +440,23 @@ def test_music_after_announcement_is_not_an_intro(monkeypatch):
     # 报幕后紧接正文、没有音乐：不归这条管
     cfg, e, x = _ann_then_music(monkeypatch, '第八百零一集一败涂地', gap_to=4.6)
     assert not R.ann_then_sting(cfg, e, x, 10.3)
+
+
+def test_announcement_with_wrong_number_but_right_title(monkeypatch):
+    """集数报错了，标题对得上：也是报幕。"""
+    cfg, e, x = _ann_then_music(monkeypatch, '第五百五十集一败涂地')
+    assert R.ann_then_sting(cfg, dict(e, title='一败涂地'), x, 10.3)
+    assert not R.ann_then_sting(cfg, dict(e, title='再败第九'), x, 10.3)
+
+
+def test_cut_never_lands_inside_story_over_music(monkeypatch):
+    """音乐和正文叠在一起：片头的尾巴压着正文开口、片尾音乐垫着最后一句，剪口都要让开人声。"""
+    x, e = R.np.zeros(75 * R.SR, R.np.float32), dict(head_pre=0.0)
+    for spoken, want in (([(4.06, 4.22), (4.38, 5.2)], 4.06), ([(0.5, 2.0), (4.1, 5.5)], None), ([(4.8, 5.6)], None), ([], None)):
+        monkeypatch.setattr(R, 'vad', lambda y, min_sil=120, v=spoken: v)
+        assert R.story_over_intro(e, x, 4.65) == want, spoken
+    y = R.np.zeros(60 * R.SR, R.np.float32)
+    for spoken, want in (([(2.0, 6.9)], 50.9), ([(2.0, 5.9)], None), ([(2.0, 6.9), (8.0, 9.0)], None), ([(2.0, 9.0)], None)):
+        monkeypatch.setattr(R, 'vad', lambda y, min_sil=120, v=spoken: v)      # 时间从剪口前 6 秒算起
+        got = R.over_music(y, 50.0)
+        assert got == (pytest.approx(want) if want else None), spoken
