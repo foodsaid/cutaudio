@@ -71,6 +71,8 @@ def clip(cfg, num, which, part):
     kept = p['tail_cut'] - p['head_cut']
     if which == 'out':
         f = out_path(cfg, s)
+        if not os.path.exists(f):                 # 以前版本剪的成品还带着原来的错后缀
+            f = os.path.splitext(f)[0] + os.path.splitext(s.get('orig', s['path']))[1]
         a, b = (0.0, min(kept, 25.0)) if part != 'tail' else (max(0.0, kept - 30.0), kept)
         return wav_bytes(read_span(f, a, b)), a
     src = s.get('orig', s['path'])
@@ -206,6 +208,14 @@ def make_handler(cfg, token, port):
             self.wfile.write(body)
 
         def _deny(self, code, why):
+            # 没读完请求内容就关连接，对方可能收不到这句话、只看到“连接被重置”：先读掉（最多 1 MB）
+            try:
+                n = min(int(self.headers.get('Content-Length') or 0), 1 << 20) if self.command == 'POST' else 0
+                if n > 0:
+                    self.connection.settimeout(2.0)
+                    self.rfile.read(n)
+            except (ValueError, OSError):
+                pass
             self._send(why, 'text/plain; charset=utf-8', code=code)
 
         def _host_ok(self):
@@ -268,9 +278,9 @@ def make_handler(cfg, token, port):
                 req = json.loads(self.rfile.read(n) or b'{}')
                 num, tokens = int(req['num']), [str(t) for t in req.get('tokens') or []]
             except (ValueError, KeyError, TypeError):
-                return self._deny(400, '请求不对')
+                return self._send('请求不对', 'text/plain; charset=utf-8', code=400)
             if len(tokens) > 20 or any(len(t) > 40 for t in tokens):
-                return self._deny(400, '时间段写得太多或太长')
+                return self._send('时间段写得太多或太长', 'text/plain; charset=utf-8', code=400)
             self._send(apply_cut(cfg, num, tokens) or '已改好', 'text/plain; charset=utf-8')
     return H
 

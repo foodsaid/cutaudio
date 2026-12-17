@@ -588,10 +588,10 @@ def _steps(cfg, info, ask, t0, target, parts, N):
 
         def export():
             if not merge_mode(cfg):
-                from .trim import OUT_NAME, run_trim
+                from .trim import OUT_NAME, names_ok, run_trim
                 tp = wpath(cfg, OUT_NAME)
                 if newer(tp, wpath(cfg, 'plan.json')) and newer(tp, cfg['_path']) and \
-                        all(os.path.exists(o['file']) and not o.get('err') for o in jload(tp)):
+                        all(os.path.exists(o['file']) and not o.get('err') for o in jload(tp)) and names_ok(cfg, jload(tp)):
                     print('   成品已是最新，跳过')
                     return
                 run_trim(cfg)

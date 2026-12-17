@@ -164,3 +164,43 @@ def test_cut_uses_real_container_not_extension(tmp_path):
         assert scan.probe(os.fspath(dst))['codec'].startswith(codec)
     (tmp_path / '坏的.mp3').write_bytes(b'not audio')
     assert trim.out_format(os.fspath(tmp_path / '坏的.mp3')) == 'mp3'      # 探测不出来：按后缀
+
+
+def test_output_gets_the_right_extension(tmp_path, make_cfg):
+    """后缀和内容不符的，成品用对的后缀；以前版本留下的错后缀成品只改名；改完会撞名的不改。"""
+    import json
+
+    from cutaudio import trim
+    from cutaudio.common import wpath
+    m4a = tmp_path / 'a.m4a'
+    write_m4a(m4a, noise(7, 20.0))
+    cfg = make_cfg()
+    book = cfg['input']
+    os.makedirs(book, exist_ok=True)
+    data = m4a.read_bytes()
+    for n in ('第1集.mp3', '第2集.m4a', '第3集.mp3', '第3集.m4a'):
+        with open(os.path.join(book, n), 'wb') as f:
+            f.write(data)
+    with open(os.path.join(book, '第4集.mp3'), 'wb') as f:
+        f.write(b'ID3' + bytes(200))
+    ext = lambda n: trim.right_ext(os.path.join(book, n))
+    assert [ext(n) for n in ('第1集.mp3', '第2集.m4a', '第3集.mp3', '第3集.m4a', '第4集.mp3')] == ['.m4a', '.m4a', '.mp3', '.m4a', '.mp3']
+
+    s = dict(path=os.path.join(book, '第1集.mp3'), key='k', sig='1', dur=20.0)
+    e = dict(idx=0, num=1, title='', src='k', start=0.0, end=20.0)
+    p = dict(idx=0, num='1', head_cut=5.0, tail_cut=15.0, dur=20.0, flags=[], head_how='', tail_how='')
+    for n, v in (('scan.json', dict(sources=[s], episodes=[e])), ('plan.json', [p])):
+        with open(wpath(cfg, n), 'w', encoding='utf-8') as f:
+            json.dump(v, f)
+    o = trim.run_trim(cfg)[0]
+    assert o['file'].endswith('第1集.m4a') and o['got'] == pytest.approx(10.0, abs=0.3)
+    # 装成旧版本的样子：后缀是错的
+    old = dict(o, file=o['file'][:-4] + '.mp3')
+    os.replace(o['file'], old['file'])
+    with open(wpath(cfg, trim.OUT_NAME), 'w', encoding='utf-8') as f:
+        json.dump([old], f)
+    ino = os.stat(old['file']).st_ino
+    assert not trim.names_ok(cfg, [old])
+    new = trim.run_trim(cfg)
+    assert [x['file'] for x in new] == [o['file']] and trim.names_ok(cfg, new)
+    assert os.stat(o['file']).st_ino == ino and not os.path.exists(old['file'])

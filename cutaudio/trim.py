@@ -1,5 +1,5 @@
-"""逐个修剪（默认的成品方式）：成品和原始文件一一对应，文件名、格式、标签、封面都不变，只剪掉每个文件的
-开头、结尾（和人工指定的中间段）。直接按剪切点拷贝音频数据，不转码：音质不变，HE-AAC 还是 HE-AAC。"""
+"""逐个修剪（默认的成品方式）：成品和原始文件一一对应，文件名、格式、标签、封面都不变（后缀和里面的格式
+不符的改正后缀），只剪掉每个文件的开头、结尾（和人工指定的中间段）。直接按剪切点拷贝音频数据，不转码：音质不变，HE-AAC 还是 HE-AAC。"""
 import json
 import os
 import re
@@ -9,9 +9,11 @@ from .common import inside, jdump, jload, kept_segs, load_scan, md5, run_ff, wpa
 
 OUT_NAME = 'trim_outputs.json'
 FMT = {'.m4a': 'ipod', '.m4b': 'ipod', '.mp4': 'ipod', '.mp3': 'mp3', '.aac': 'adts', '.flac': 'flac',
-       '.opus': 'ogg', '.ogg': 'ogg', '.wav': 'wav'}
+       '.opus': 'ogg', '.ogg': 'ogg', '.wav': 'wav', '.wma': 'asf'}
 # 文件实际的封装格式（探测出来的格式名里含这些词）-> 输出用的封装
 REAL = {'mp4': 'ipod', 'mp3': 'mp3', 'aac': 'adts', 'flac': 'flac', 'ogg': 'ogg', 'wav': 'wav', 'asf': 'asf'}
+# 封装 -> 该用的后缀
+EXT = {'ipod': '.m4a', 'mp3': '.mp3', 'adts': '.aac', 'flac': '.flac', 'ogg': '.ogg', 'wav': '.wav', 'asf': '.wma'}
 FULL = 0.05           # 保留段和整个文件相差不到这么多秒：原样复制
 
 
@@ -19,12 +21,34 @@ def src_path(s):
     return s.get('orig', s['path'])
 
 
+def right_ext(src):
+    """成品用什么后缀：和里面的格式一致就不变；不一致（.mp3 里装着 MP4/AAC）改成对的。
+    有的播放器只看后缀，拿 MP3 的办法去解 AAC，个别集时长认错、放出来是杂音或放不了。
+    原来的文件夹里已经有改完同名的另一个文件时不改，免得两个成品抢一个名字。"""
+    stem, ext = os.path.splitext(src)
+    want = FMT.get(ext.lower())
+    try:
+        with open(src, 'rb') as f:
+            head = f.read(12)
+    except OSError:
+        return ext
+    if head[4:8] == b'ftyp':
+        real = 'ipod'
+    elif want in ('mp3', 'adts') and head[:3] != b'ID3' and head[:1] != b'\xff' or want == 'ipod':
+        real = out_format(src)                    # 开头看不出来的才打开探测
+    else:
+        real = want
+    if not real or not want or real == want or os.path.exists(stem + EXT[real]):
+        return ext
+    return EXT[real]
+
+
 def out_path(cfg, s):
-    """成品路径：和原始文件同名，原来在子文件夹里的也放进同名子文件夹。"""
+    """成品路径：和原始文件同名（后缀不对的改正，见 right_ext），原来在子文件夹里的也放进同名子文件夹。"""
     rel = os.path.relpath(src_path(s), cfg['input'])
     if rel.startswith('..') or os.path.isabs(rel):
         rel = os.path.basename(src_path(s))
-    dst = os.path.join(cfg['output'], rel)
+    dst = os.path.join(cfg['output'], os.path.splitext(rel)[0] + right_ext(src_path(s)))
     if not inside(dst, cfg['output']) or inside(dst, cfg['input']):
         raise SystemExit(f'成品路径不对：{dst}（必须在成品目录里、不能在原书目录里）')
     return dst
@@ -48,7 +72,7 @@ def _sig(s, segs):
 
 def out_format(src):
     """剪切后用什么封装：看文件里面实际是什么格式，不看后缀——网上的书常有后缀写成 .mp3、里面却是 MP4/AAC 的，
-    按后缀封装会写不出来。成品和原文件一样：文件名（含后缀）不变，里面的格式也不变。探测不出来才按后缀。"""
+    按后缀封装会写不出来。里面的格式不变，后缀由 right_ext 改正。探测不出来才按后缀。"""
     import av
     try:
         with av.open(src) as c:
@@ -128,6 +152,10 @@ def run_trim(cfg, force=False):
         sig = _sig(s, segs)
         want = sum(b - a for a, b in segs)
         old = prev.get(dst)
+        was = os.path.splitext(dst)[0] + os.path.splitext(src_path(s))[1]
+        if not force and not old and was != dst and (prev.get(was) or {}).get('sig') == sig and os.path.exists(was):
+            os.replace(was, dst)                  # 以前版本留下的成品，只是后缀不对：改名就行，不用重剪
+            old = prev[dst] = dict(prev.pop(was), file=dst)
         if not force and old and old.get('sig') == sig and os.path.exists(dst):
             outs.append(old)
             continue
@@ -170,9 +198,18 @@ def run_trim(cfg, force=False):
     if failed:
         print(f'  ! 共 {len(failed)} 个文件剪切失败，已写进“需要核对.txt”；其余照常导出，再运行一次会重试失败的', flush=True)
     kept_h = sum(o['want'] for o in outs) / 3600
+    fixed = [o for o in outs if os.path.splitext(o['file'])[1] != os.path.splitext(o['src'])[1]]
+    if fixed:
+        a, b = os.path.splitext(fixed[0]['src'])[1], os.path.splitext(fixed[0]['file'])[1]
+        print(f'  {len(fixed)} 个原始文件的后缀和里面的格式不符（写的是 {a}，实际是 {b}），成品已改成对的后缀，声音不变', flush=True)
     print(f"  成品 {len(outs)} 个文件（新剪 {len(jobs)}，未变跳过 {skipped}），共 {kept_h:.1f} 小时，"
-          f"文件名和原来一样，输出目录：{cfg['output']}" + (f'；删除不再需要的旧成品 {len(stale)} 个' if stale else ''))
+          f"文件名和原来一样{'（后缀除外）' if fixed else ''}，输出目录：{cfg['output']}" + (f'；删除不再需要的旧成品 {len(stale)} 个' if stale else ''))
     return outs
+
+
+def names_ok(cfg, outs):
+    """已有的成品名字还对不对（以前的版本不改后缀）。不对就要再导出一次。"""
+    return all(os.path.splitext(o['file'])[1] == right_ext(o['src']) for o in outs)
 
 
 def mismatched(outs, tol=1.5):
