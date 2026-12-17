@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 
 from .common import inside, jdump, jload, kept_segs, load_scan, md5, run_ff, wpath, jload_cache
@@ -93,6 +94,31 @@ def _duration(path):
         return None
 
 
+def real_jpeg(src, dst):
+    """把 src 里的封面取出来、按实际内容转成 JPEG，放在 dst 旁边。转不了返回 None。"""
+    raw, jpg = dst + '.cover.raw', dst + '.cover.jpg'
+    run_ff(['-v', 'error', '-y', '-i', src, '-map', '0:v:0', '-c', 'copy', '-f', 'image2pipe', raw], capture_output=True)
+    if os.path.exists(raw):
+        run_ff(['-v', 'error', '-y', '-i', raw, '-frames:v', '1', '-q:v', '2', jpg], capture_output=True)
+        os.remove(raw)
+    if os.path.exists(jpg) and os.path.getsize(jpg) > 0:
+        return jpg
+    if os.path.exists(jpg):
+        os.remove(jpg)
+    return None
+
+
+def copy_whole(src, dst):
+    """剪不了的文件原样放进成品：多几秒片头，好过少一集。返回放成了没有。"""
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst + '.tmp')
+        os.replace(dst + '.tmp', dst)
+        return True
+    except OSError:
+        return False
+
+
 def cut_file(src, dst, segs, cover, full_dur):
     """把 src 里 segs 这几段拷贝成 dst（不转码）。返回成品时长（秒）。"""
     if os.path.realpath(src) == os.path.realpath(dst):
@@ -104,7 +130,6 @@ def cut_file(src, dst, segs, cover, full_dur):
     ext = os.path.splitext(dst)[1].lower()
     tmp = dst + '.tmp' + ext
     if len(segs) == 1 and segs[0][0] <= FULL and segs[0][1] >= full_dur - FULL:
-        import shutil
         shutil.copy2(src, tmp)
     else:
         lst = dst + '.list.txt'
@@ -112,17 +137,32 @@ def cut_file(src, dst, segs, cover, full_dur):
         with open(lst, 'w', encoding='utf-8') as f:
             for a, b in segs:
                 f.write(f"file '{q}'\ninpoint {a:.3f}\noutpoint {b:.3f}\n")
-        cmd = ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', lst, '-i', src, '-map', '0:a']
-        if cover:
-            cmd += ['-map', '1:v:0', '-disposition:v:0', 'attached_pic']
-        cmd += ['-map_metadata', '1', '-map_chapters', '-1', '-c', 'copy']
         fmt = out_format(src)
-        if fmt:
-            cmd += ['-f', fmt]
-        if fmt in ('ipod', 'mp4', 'mov'):
-            # 剪掉开头后时间轴从 0 开始：不归零的话文件里记着“从第 10 秒开始播”，有的播放器会先空等 10 秒
-            cmd += ['-bsf:a', 'setts=ts=TS-STARTPTS', '-movflags', '+faststart']
-        r = run_ff(cmd + [tmp], capture_output=True)
+
+        def write(pic):
+            """pic：封面来源的参数，None 不带封面。"""
+            cmd = ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', lst, '-i', src]
+            if pic:
+                cmd += ['-i', pic]
+            cmd += ['-map', '0:a']
+            if pic is not None:
+                cmd += ['-map', '2:v:0' if pic else '1:v:0', '-disposition:v:0', 'attached_pic']
+            cmd += ['-map_metadata', '1', '-map_chapters', '-1', '-c', 'copy']
+            if fmt:
+                cmd += ['-f', fmt]
+            if fmt in ('ipod', 'mp4', 'mov'):
+                # 剪掉开头后时间轴从 0 开始：不归零的话文件里记着“从第 10 秒开始播”，有的播放器会先空等 10 秒
+                cmd += ['-bsf:a', 'setts=ts=TS-STARTPTS', '-movflags', '+faststart']
+            return run_ff(cmd + [tmp], capture_output=True)
+        r = write('' if cover else None)
+        if r.returncode and cover:
+            # 封面写不进去（标着 JPEG、里面却是 WebP 之类）：转成真正的 JPEG 再写，还不行就不带封面，不能因为封面丢了这一集
+            jpg = real_jpeg(src, dst)
+            if jpg:
+                r = write(jpg)
+                os.remove(jpg)
+            if r.returncode:
+                r = write(None)
         os.remove(lst)
         if r.returncode:
             if os.path.exists(tmp):
@@ -168,8 +208,8 @@ def run_trim(cfg, force=False):
         full = max(e['end'] for e in by[s['key']]) if by.get(s['key']) else s.get('dur') or 0.0
         try:
             got = cut_file(src_path(s), dst, segs, s.get('cover'), full)
-        except Exception as ex:          # 一个文件剪不了不能让整本书停下：记下来，写进“需要核对.txt”，下次重试
-            return dict(file=dst, src=src_path(s), want=round(want, 3), got=None, sig=None, err=f'{type(ex).__name__}: {ex}'[:300])
+        except Exception as ex:          # 一个文件剪不了不能让整本书停下：先放原文件，记下来写进“需要核对.txt”，下次重试
+            return dict(file=dst, src=src_path(s), want=round(want, 3), got=None, sig=None, whole=copy_whole(src_path(s), dst), err=f'{type(ex).__name__}: {ex}'[:300])
         return dict(file=dst, src=src_path(s), want=round(want, 3), got=None if got is None else round(got, 3), sig=sig)
     done, finished = 0, False
     try:
@@ -196,13 +236,16 @@ def run_trim(cfg, force=False):
     for o in failed[:5]:
         print(f"  ! 剪切失败：{os.path.basename(o['file'])}：{o['err']}", flush=True)
     if failed:
-        print(f'  ! 共 {len(failed)} 个文件剪切失败，已写进“需要核对.txt”；其余照常导出，再运行一次会重试失败的', flush=True)
+        lost = sum(not o.get('whole') for o in failed)
+        print(f'  ! 共 {len(failed)} 个文件剪切失败，' + (f'{len(failed) - lost} 个先放了没剪的原文件，' if lost < len(failed) else '') +
+              (f'{lost} 个没有成品，' if lost else '') + '再运行一次会重试', flush=True)
     kept_h = sum(o['want'] for o in outs) / 3600
     fixed = [o for o in outs if os.path.splitext(o['file'])[1] != os.path.splitext(o['src'])[1]]
     if fixed:
         a, b = os.path.splitext(fixed[0]['src'])[1], os.path.splitext(fixed[0]['file'])[1]
         print(f'  {len(fixed)} 个原始文件的后缀和里面的格式不符（写的是 {a}，实际是 {b}），成品已改成对的后缀，声音不变', flush=True)
-    print(f"  成品 {len(outs)} 个文件（新剪 {len(jobs)}，未变跳过 {skipped}），共 {kept_h:.1f} 小时，"
+    good = sum(not o.get('err') or bool(o.get('whole')) for o in outs)
+    print(f"  成品 {good} 个文件（新剪 {len(jobs)}{f'，其中失败 {len(failed)}' if failed else ''}，未变跳过 {skipped}），共 {kept_h:.1f} 小时，"
           f"文件名和原来一样{'（后缀除外）' if fixed else ''}，输出目录：{cfg['output']}" + (f'；删除不再需要的旧成品 {len(stale)} 个' if stale else ''))
     return outs
 

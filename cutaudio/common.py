@@ -25,6 +25,7 @@ DEFAULTS = dict(
     export_episodes=False,        # 另外导出逐集文件（重命名+剪切后）
     exclude=[],                   # 不放进成品的集（文件编号），如混进来的别的书、预告：[736, 998]
     swap=[],                      # 顺序颠倒、要对调的两集（文件编号）：[[957, 958]]
+    check_all=False,              # 没有固定片头片尾的大书默认先抽约 100 集听，都不用剪就不再逐集听；true = 每集都听
     integrity_ok=[],              # 集数核对报了、但确认没问题的集（不再提醒）
     keep_windows=False,           # auto 做完后保留 work/书名/win（每集首尾窗口，十几 GB）；默认清掉，需要时自动重新生成
     chapter_title='第{num}集 {title}',

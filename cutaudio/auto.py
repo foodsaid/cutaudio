@@ -453,12 +453,12 @@ def write_report(cfg, info, t0):
             '对调 ' + '、'.join(f'第 {a}/{b} 集' for a, b in cfg.get('swap') or []) if cfg.get('swap') else '') if x))
     lines += ['', '成品：']
     if trim:
-        have = [o for o in outs if os.path.exists(o['file']) and not o.get('err')]
+        have = [o for o in outs if os.path.exists(o['file']) and (not o.get('err') or o.get('whole'))]
         lines.append(f"  {len(have)} 个文件，和原始文件同名、同格式（不转码），共 {sum(o['want'] for o in have) / 3600:.1f} 小时、"
                      f"{sum(os.path.getsize(o['file']) for o in have) / 1e9:.2f} GB，在 {cfg['output']}")
         failed = [o for o in outs if o.get('err')]
         if failed:
-            lines.append(f"  剪切失败 {len(failed)} 个（见“需要核对.txt”，再运行一次会重试）：" +
+            lines.append(f"  剪切失败 {len(failed)} 个，其中 {sum(bool(o.get('whole')) for o in failed)} 个先放了没剪的原文件（见“需要核对.txt”，再运行一次会重试）：" +
                          '、'.join(os.path.basename(o['file']) for o in failed[:10]) + ('…' if len(failed) > 10 else ''))
         unread = (jload(wpath(cfg, 'scan.json')).get('unreadable') or [])
         if unread:

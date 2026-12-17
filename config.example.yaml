@@ -11,4 +11,5 @@ parts: auto                      # 合并时的分卷数：auto（约 35 小时�
 # asr: {engine: whisper}         # 默认 auto：装了 Qwen3-ASR（安装时加 [qwen]）又有显卡就只用它一个模型、不问大模型；这样写改回 Whisper
 # tail_window: 400               # 集尾口播广告很长时加大
 # platform_words: [某听书平台]     # 这本书所在平台/App 的名字，主播口播里出现即视为插话
+# check_all: true                # 没有固定片头片尾的大书默认先抽约 100 集听，都不用剪就整本原样保留；这样写改成每集都听
 # chat_words: [某粉丝团名]          # 这位主播专用的口头语

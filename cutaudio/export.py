@@ -193,11 +193,14 @@ def run_merge(cfg, parts=None, force=False):
     """合并成 m4b：先逐个修剪（和默认成品的剪口完全一样），再把剪好的文件按顺序拼成分卷，写章节、标签、封面。"""
     from .trim import run_trim, src_path
     outs = run_trim(cfg)
-    bad = [o for o in outs if o.get('err')]
-    if bad:
-        # 合并成一个 m4b 时少了文件就是缺集：停下来，不拼一个不完整的成品
-        raise RuntimeError(f'{len(bad)} 个文件剪切失败，没法合并：' + '；'.join(f"{os.path.basename(o['file'])}（{o['err']}）" for o in bad[:3]))
     scan = load_scan(cfg)
+    n_eps = Counter(e['src'] for e in scan['episodes'])
+    single = {src_path(s) for s in scan['sources'] if n_eps[s['key']] == 1}
+    bad = [o for o in outs if o.get('err') and not (o.get('whole') and o['src'] in single)]
+    if bad:
+        # 合并成一个 m4b 时少了文件就是缺集：停下来，不拼一个不完整的成品。
+        # 放了没剪的原文件的照样拼；一个文件里有几集的不行（章节位置是按剪好的算的）
+        raise RuntimeError(f'{len(bad)} 个文件剪切失败，没法合并：' + '；'.join(f"{os.path.basename(o['file'])}（{o['err']}）" for o in bad[:3]))
     plan = {p['idx']: p for p in jload(wpath(cfg, 'plan.json'))}
     by_src = {}
     for e in scan['episodes']:

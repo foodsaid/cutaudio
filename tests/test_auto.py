@@ -368,7 +368,8 @@ def test_bad_file_and_failed_cut_do_not_stop_the_book(book, tmp_path, monkeypatc
     auto.run_auto(os.fspath(book), yes=True)
     out = tmp_path / 'output' / '测试书'
     names = {f.name for f in out.glob('*.m4a')}
-    assert bad not in names and '0003-第002集 标题2.m4a' in names and len(names) == 6
+    assert '0003-第002集 标题2.m4a' in names and len(names) == 7
+    assert (out / bad).read_bytes() == (book / bad).read_bytes()          # 剪不了的先放原文件，不能少一集
     notes = (out / '需要核对.txt').read_text(encoding='utf-8')
     assert '9999-坏文件.mp3' in notes and '读不了' in notes
     assert '剪切失败' in notes and bad in notes
@@ -378,7 +379,7 @@ def test_bad_file_and_failed_cut_do_not_stop_the_book(book, tmp_path, monkeypatc
     auto.run_auto(os.fspath(book), yes=True)
     log = capsys.readouterr().out
     assert '已扫描过' in log and '新剪 1' in log
-    assert (out / bad).exists()
+    assert (out / bad).read_bytes() != (book / bad).read_bytes()
 
 
 def test_existing_config_follows_renamed_book_folder(tmp_path):

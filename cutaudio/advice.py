@@ -260,6 +260,7 @@ def build(cfg, plan=None, progress=True):
     srcs = {x['key']: x for x in scan['sources']}
     todo = [(p, q) for p in plan for q in questions(p)]
     if not todo:
+        jdump([], wpath(cfg, 'advice.json'))      # 上次的建议作废，不然报告里还会叫人去改已经没有的剪口
         write(cfg, [], 0)
         return []
     tier = R._S.tier

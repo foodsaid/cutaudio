@@ -139,3 +139,13 @@ def test_release_main_drops_the_big_model(monkeypatch):
     asr.release_main()
     assert asr._asr is None and M.model.done
     asr.release_main()                                  # 没载入过：什么也不做
+
+
+def test_old_advice_is_dropped_when_nothing_is_left_to_check(make_cfg, monkeypatch):
+    from cutaudio import advice
+    from cutaudio.common import jdump, wpath
+    cfg = make_cfg()
+    jdump([dict(num='0031', prio='先听')], wpath(cfg, 'advice.json'))
+    monkeypatch.setattr(advice, 'load_scan', lambda cfg: dict(episodes=[], sources=[]))
+    plan = [dict(idx=0, num='0031', flags=[], head_cut=0.0, tail_cut=9.0, dur=9.0, head_how='', tail_how='')]
+    assert advice.build(cfg, plan) == [] and advice.load(cfg) == []

@@ -807,9 +807,11 @@ def refine_stale(cfg):
     from .skeleton import load as load_skeleton
     if load_skeleton(cfg) and not os.path.exists(wpath(cfg, 'skeleton_cache.json')):
         return True                                                  # 有骨架、核对的结果却丢了：重做
-    return not os.path.exists(sp) or jload(sp).get('v') != SV     # 骨架核对没做过或规则改了
+    st = jload(sp) if os.path.exists(sp) else {}
+    return st.get('v') != SV or st.get('pv') != PV                # 骨架核对没做过，或者规则改了
 
 
+PV = 1                # 拼剪切方案的规则版本：改了就用已有的识别结果重拼一次方案，不用重新识别
 ANN_MODES = ('keep', 'cut')
 
 
@@ -823,9 +825,33 @@ def ann_mode(cfg):
     return 'cut' if old is True else ('off' if old is False else 'keep')
 
 
+RARE_ANN = 0.02       # 全书像报幕的集不到这个比例：这本书不报集数，那几处是正文里碰巧说到数字
+
+
+def no_announcement(eps, cache):
+    """这本书是不是根本不报集数。报幕要么几乎每集都有，要么没有；几千集里零星几集“像报幕”的，
+    是正文被听成了报幕（“十几个孩子”“三十几米高”：“集”常听成“几”，所以“十几”也像“第十集”）。"""
+    cs = [cache[str(e['idx'])] for e in eps if not e['untouched']]
+    return sum('报幕' in c['hh'] for c in cs) < RARE_ANN * len(cs)
+
+
+def drop_announcement(c):
+    """不报集数的书里“像报幕”的一集：不按它剪。有片头的剪到片头结束；没有片头的开头不剪。
+    听到了主播插话的不动（那是另有依据的）。"""
+    if '报幕' not in c['hh'] or '插话' in c['hh']:
+        return c
+    c = dict(c, fl=[f for f in c['fl'] if '插话' in f or ('报幕' not in f and '片头口播已剪' not in f)])
+    hk = c.pop('hk', None)
+    c.pop('mc', None)
+    if c['hh'].startswith('片头+'):
+        return dict(c, hc=c['hc'] if hk is None else hk, hh='片头')
+    return dict(c, hc=0.0, hh='')
+
+
 def build_plan(eps, cache, mode='keep'):
     """由每集的精修结果拼出剪切方案，并把与全书多数情况不一致的集标出来。"""
     plan = []
+    no_ann = no_announcement(eps, cache)
     for e in eps:
         L = e['end'] - e['start']
         row = dict(idx=e['idx'], num=e['numstr'], title=e['title'], dur=round(L, 3), head_cut=0.0, tail_cut=round(L, 3),
@@ -834,6 +860,8 @@ def build_plan(eps, cache, mode='keep'):
             row['flags'].append('保留原样')
         else:
             c = cache[str(e['idx'])]
+            if no_ann:
+                c = drop_announcement(c)
             hc, hh, fl, tc, th = c['hc'], c['hh'], list(c['fl']), c['tc'], c['th']
             mc = None
             if mode == 'keep' and c.get('hk') is not None:
@@ -890,6 +918,25 @@ def build_plan(eps, cache, mode='keep'):
     return plan
 
 
+SAMPLE = 100          # 没有固定片头片尾的书，先抽这么多集听
+
+
+def sample_first(cfg, eps, regs):
+    """要不要先抽样听：指纹没找到固定片头片尾的大书才抽。返回抽到的集（全书均匀，加上最后几集），不抽返回 None。"""
+    act = [e for e in eps if not e['untouched']]
+    if cfg.get('check_all') or len(act) < 3 * SAMPLE or \
+            any(k in regs[str(e['idx'])] for e in act for k in ('head_end', 'tail_start')):
+        return None
+    pick = {round(i * (len(act) - 1) / (SAMPLE - 1)) for i in range(SAMPLE)} | set(range(len(act) - BOOK_END, len(act)))
+    return [act[i] for i in sorted(pick)]
+
+
+def nothing_to_cut(cfg, pick, cache):
+    """抽到的集是不是全都不用剪、也没有拿不准的。"""
+    return not any(p['flags'] or p['head_cut'] > 0 or p['tail_cut'] < p['dur'] - 0.01 or p.get('cuts')
+                   for p in build_plan(pick, cache, ann_mode(cfg)))
+
+
 def run_refine(cfg, extra=None):
     if cfg['llm']['enabled']:
         from .titles import classify_notes
@@ -909,15 +956,35 @@ def run_refine(cfg, extra=None):
     for e in eps:
         if 'head_end' in regs[str(e['idx'])]:
             e['head_base'] = e['head_pre'] + regs[str(e['idx'])]['head_end']      # 片头结束处：单模型据此定开头听多长
-    todo = [e for e in eps if not e['untouched'] and (cache.get(str(e['idx'])) or {}).get('v') != rules_version(cfg)]
+    if cfg.get('check_all'):
+        cache = {k: c for k, c in cache.items() if not c.get('sm')}      # 以前靠抽样跳过的，这次逐集听
+
+    def left(xs):
+        return [e for e in xs if not e['untouched'] and (cache.get(str(e['idx'])) or {}).get('v') != rules_version(cfg)]
+    todo = left(eps)
     screen = screen_model(cfg)
     args = (regs, srcs, cache, cpath, use_llm, has_tail_tpl)
+    from . import skeleton as K
+    sk = None
+    pick = sample_first(cfg, eps, regs) if todo else None
+    if pick:
+        print(f'  没有固定的片头片尾：先抽 {len(pick)} 集听，都不用剪就不再逐集听', flush=True)
+        if left(pick):
+            refine_many(cfg, left(pick), *args, tier='')
+        sk = K.ensure(cfg)
+        todo = left(eps)
+        if todo and not sk and nothing_to_cut(cfg, pick, cache):
+            print(f'  抽到的集都不用剪：其余 {len(todo)} 集原样保留（想逐集都听：配置里写 check_all: true）', flush=True)
+            for e in todo:
+                cache[str(e['idx'])] = dict(v=rules_version(cfg), hc=0.0, hh='', fl=[], tc=float(e['end'] - e['start']),
+                                            th='', ht='', sm=1)
+            jdump(cache, cpath)
+            todo = []
     if todo:
         if screen:
             print(f"  先用快模型 {screen} 过一遍 {len(todo)} 集，有疑问的集再用 {cfg['asr']['model']} 复查", flush=True)
         refine_many(cfg, todo, *args, tier=screen)
-    from . import skeleton as K
-    sk = K.ensure(cfg)
+    sk = sk or K.ensure(cfg)
 
     def planned():
         # 有骨架的书：骨架对得上的那一头直接确认，只把对不上的留给复查、核对
@@ -934,7 +1001,7 @@ def run_refine(cfg, extra=None):
     plan, cnt = planned()
     if cnt:
         print('  按骨架核对：' + K.summary(cnt), flush=True)
-    jdump(dict(v=K.SV, cnt=cnt or {}), wpath(cfg, 'skeleton_stats.json'))
+    jdump(dict(v=K.SV, pv=PV, cnt=cnt or {}), wpath(cfg, 'skeleton_stats.json'))
     asr_flush(cfg)
     llm_record(cfg)          # 记下这次实际问了大模型几次
     jdump(plan, wpath(cfg, 'plan_auto.json'))      # 自动结果单独存一份：fix 只在它上面套人工修改，不必重算

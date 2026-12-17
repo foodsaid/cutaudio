@@ -80,7 +80,7 @@ def build(cfg):
     from .trim import OUT_NAME, mismatched
     for o in mismatched(_j(cfg, OUT_NAME) or []):
         if o.get('err'):
-            must.append(dict(file=os.path.basename(o['file']), what=f"剪切失败：{o['err']}", where='整个文件',
+            must.append(dict(file=os.path.basename(o['file']), what=('剪切失败，成品里先放了没剪的原文件：' if o.get('whole') else '剪切失败，没有成品：') + o['err'], where='整个文件',
                              how='再运行一次同一条命令会重试；还不行就检查原始文件能不能播放'))
             continue
         must.append(dict(file=os.path.basename(o['file']), what=f"成品时长 {o.get('got')} 秒，应为 {o['want']} 秒",
