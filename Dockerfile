@@ -5,7 +5,7 @@ FROM python:3.14-slim-bookworm
 
 # 没有 NVIDIA 显卡：docker build --build-arg EXTRAS= .（镜像小很多）
 ARG EXTRAS=gpu
-COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.17 /uv /bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
     PATH=/app/.venv/bin:$PATH \
