@@ -144,9 +144,18 @@ def check_all(cfg, trim, items, hc, sk):
         elif has_ann and not m:
             bad.append((name, '开头', '没听到“第几集”，可能多剪了：' + text[:12]))
         return bad
+    n = len(items)
+    unit = '个文件' if trim else '章'
+    print(f'   逐个重听 {n} {unit}的开头、结尾，看还有没有固定的开场白、结束语…', flush=True)
+    step = max(100, n // 10)
+    bad = []
     with ThreadPoolExecutor(R.asr_threads(cfg)) as ex:
-        bad = [b for r in ex.map(one, zip(items, story)) for b in r]
-    return dict(checked=len(items), bad=bad, all=True)
+        for k, r in enumerate(ex.map(one, zip(items, story))):
+            bad += r
+            if (k + 1) % step == 0 and k + 1 < n:
+                print(f'   已重听 {k + 1}/{n} {unit}', flush=True)
+                R.asr_flush(cfg)
+    return dict(checked=n, bad=bad, all=True)
 
 
 def run_verify(cfg, trim=False):
