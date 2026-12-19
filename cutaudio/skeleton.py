@@ -538,6 +538,7 @@ def apply(cfg, plan, eps, progress=True):
         R.asr_flush(cfg)
     jdump(cache, cpath)
     scr2 = R.screen_model(cfg) or ''
+    redo = []
     for row in plan:
         e = by[row['idx']]
         if e['untouched'] and '保留原样' in row['flags']:
@@ -547,13 +548,35 @@ def apply(cfg, plan, eps, progress=True):
             continue
         judge(cfg, e, row, dict(cache[str(e['idx'])], has_head=bool(sk['head_grams']), has_tail=bool(sk['tail_grams'])), keep, cnt)
         if cut_before_outro(row, cache[str(e['idx'])]):
-            R._S.tier = scr2
-            try:
-                restore_story(cfg, e, srcs[e['src']], row, cache[str(e['idx'])], cnt)
-            finally:
-                R._S.tier = tier
+            redo.append((e, row))
+    if redo:
+        restore_many(cfg, redo, srcs, cache, scr2, cnt, progress)
     R.asr_flush(cfg)
     return dict(cnt)
+
+
+def restore_many(cfg, redo, srcs, cache, tier, cnt, progress=True):
+    """剪口比结束语早的集，几集同时重听剪口到结束语之间（和精修一样的线程数）。每集只改自己那一行，计数各记各的再合起来。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import refine as R
+
+    def one(item):
+        e, row = item
+        R._S.tier = tier                          # 每个线程各记各的识别模型
+        c = Counter()
+        restore_story(cfg, e, srcs[e['src']], row, cache[str(e['idx'])], c)
+        return c
+    if progress:
+        print(f'  剪口比结束语早的 {len(redo)} 集，重听一遍看有没有剪掉正文…', flush=True)
+    step = max(50, len(redo) // 10)
+    with ThreadPoolExecutor(R.asr_threads(cfg)) as ex:
+        for k, c in enumerate(ex.map(one, redo)):
+            cnt.update(c)
+            if progress and (k + 1) % step == 0 and k + 1 < len(redo):
+                print(f'  已重听 {k + 1}/{len(redo)} 集', flush=True)
+                R.asr_flush(cfg)
+    if progress:
+        print(f'  已重听 {len(redo)}/{len(redo)} 集', flush=True)
 
 
 def judge(cfg, e, row, m, keep, cnt):
